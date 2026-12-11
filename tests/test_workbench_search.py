@@ -350,3 +350,19 @@ def test_function_span_for_a_constructor_with_initializers():
     assert text[s:e].strip() == 'a = 2;'
     # a ternary's colon after a call is not an initializer list
     assert pl._definition_brace('f(x) : y;', 1) is None
+
+
+def test_ablation_does_not_split_a_moved_statement():
+    # round 58, 0x9E910 (start unreadable by equiv): a move of func_0009D990() was ablated by restoring its
+    # old line alone, which called it twice; a hunk revert must leave each line counted as in start or parent
+    start = 'int a = f();\ng();\nint b = h();\nreturn a + b;'
+    moved = 'int a = f();\nint b = h();\ng();\nreturn a + b;'
+    doubled = 'int a = f();\ng();\nint b = h();\ng();\nreturn a + b;'
+    lost = 'int a = f();\nint b = h();\nreturn a + b;'
+    assert search.same_lines(start, start, moved)
+    assert search.same_lines(moved, start, moved)
+    assert not search.same_lines(doubled, start, moved)
+    assert not search.same_lines(lost, start, moved)
+    # a rewrite of a line and its revert are both fine
+    split = 'int a = f();\ng();\nint b = h();\nint r = a;\nr += b;\nreturn r;'
+    assert search.same_lines(start, start, split) and search.same_lines(split, start, split)

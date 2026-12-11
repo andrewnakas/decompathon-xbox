@@ -77,6 +77,17 @@ def declaration_conflicts(addr, text):
     return names.conflicts(known, verdict, project)
 
 
+def same_lines(body, a, b):
+    """Whether every statement line of body occurs as often as in a or in b, or a count between:
+    reverting one hunk of a moved statement (its removal or its insertion alone) doubles or loses
+    it, and the text rules do not see that when the equivalence check cannot read the start."""
+    def counts(t):
+        return collections.Counter(' '.join(mutators.code(x).split()) for x in t.split('\n')
+                                   if mutators.code(x).strip() not in ('', '{', '}'))
+    n, ca, cb = counts(body), counts(a), counts(b)
+    return all(min(ca[k], cb[k]) <= n[k] <= max(ca[k], cb[k]) for k in set(n) | set(ca) | set(cb))
+
+
 def ledger_rates():
     """origin -> (tries, improvements over the parent) across every function."""
     q = '''select c.origin, count(*), sum(case when c.ok=1 and p.ok=1 and (c.match > p.match or c.dist < p.dist
@@ -398,6 +409,8 @@ class Search:
                 body = '\n'.join(b)
                 if mutators.policy(body, self.body0)[0]:
                     continue
+                if not same_lines(body, self.body0, best.body):
+                    continue        # half of a move: a statement lost or doubled
                 if self.checked and equiv.equivalent(self.body0, body, facts=self.facts)[0] is not True:
                     continue
                 self.seen.add(scorer.digest(self.full(body)))
