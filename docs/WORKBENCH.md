@@ -687,3 +687,83 @@ matches these techniques come from kept to: no `volatile`, no
 dead locals, names that describe behaviour. `search` holds its candidates to
 the same (see above), and flags a result that adds a one-use local without
 reaching a match.
+
+## Equivalence: bisim
+
+`xbx bisim ADDR [FILE]` or `xbx bisim UNIT.cpp` compiles the unit and asks
+whether it does what retail does, not how close its bytes are. Use it on
+every unit before it goes to the non-matching tier, and on the tier itself
+now and then: a score-driven search never sees a constant one ulp off or a
+test that is wrong only for a NaN, because those change one or two bytes.
+
+An earlier draft of one unit, with a degrees-to-angle constant spelled
+`182.04444f` where retail has `182.04445f` (fuzzy score unchanged by the fix):
+
+    $ xbx bisim 000B8A60 draft.cpp
+    bisim 000B8A60 draft.cpp: 101 path pairs walked; 0 control/NaN difference(s), 9 path(s) with a value on one side, 4 token(s) on one side of the whole function
+    VALUE    retail +0x2d6  ours +0x2db  (entry/f/case3/t/f/f)
+             retail: =4:43360b61
+             ours:   =4:43360b60
+    one-sided tokens (fields [off], immediates #, addresses @, constants =size:value):
+      retail only: =4:43360b61 (182.04445) =4:c3360b61 (-182.04445)
+      ours only:   =4:43360b60 (182.04443) =4:c3360b60 (-182.04443)
+
+What it does (xbx/workbench/bisim.py):
+
+- **The walk.** Both control-flow graphs are walked in lockstep from the
+  entry. Unconditional jumps are followed, so block order, tail merging and
+  jump threading do not matter. A conditional branch must test the same
+  condition on both sides; `je` against `jne` pairs retail's taken arm with
+  our fall-through. Calls are sync points, returns and tail calls must agree,
+  and a switch is compared case by case through both tables (a byte index
+  table included). The path printed with each finding (`entry/f/case3/t`)
+  is how to get there: false, case 3, taken.
+- **x87 compares.** A branch on `fnstsw ax; test ah, M; jcc` (or
+  `and ah, M; cmp ah, K`) is read as the set of compare outcomes that take
+  it, out of less, equal, greater and unordered. Sides that agree on the
+  ordered outcomes but not on unordered are reported as `NAN`: `x < c`
+  (`test ah, 5; jp`) against `!(x >= c)` (`test ah, 1; jne`).
+- **Values per path (`VALUE`).** Between control points, instructions are
+  compared with registers as R and stack offsets as S (an `ebp` frame
+  included). A field reached through a register that `lea` moved is written
+  at its offset from where the register came from. For each path, the
+  tokens that carry meaning (field offsets `4:[0x48]`, immediates `#0x134`,
+  globals and call targets `@001EB938`, constants `=4:43360b61`) are
+  compared as sets; a token one side has on a path is excused when the other
+  side has it on an enclosing or enclosed path (hoisted or sunk), or when
+  this side has it in both arms of the branch above and the other side in
+  one (computed before the branch). One arm alone is not excused: that is
+  how an inverted test shows when the arms otherwise look alike.
+- **Constants by value.** A read of memory nothing writes (a section without
+  the writable flag) is keyed by the bytes it reads: retail's from the
+  image, ours from our own object (`__real@...`) or from the image for an
+  `extern` constant. Float values are printed in their shortest spelling.
+  Our other blocks (strings, vtables, EH handler stubs) count as the address
+  the matcher placed them at only when retail's bytes there are ours,
+  relocation fields aside.
+- **Selects.** A branch on one side whose two arms differ only in the
+  constant they put somewhere and then meet (`jg; push 0 / push 1`) is read
+  as the `setcc` the other side has.
+- **One-sided tokens.** The same tokens over the whole function: present on
+  one side only.
+
+Exit status 1 when anything is flagged, 0 when the walk agrees everywhere
+and no token is one-sided. `--all` also prints the differing segments that
+only reorder.
+
+What it flags that is still codegen (read the segment before changing the
+source), from a pass over 349 non-matching units of one project:
+
+- the same counter compared signed on one side and unsigned on the other
+  (`jl` against `jb`) for a range where both agree;
+- `?:` or `if` arms the compiler duplicated, or call tails it cross-jumped,
+  on one side only;
+- a pointer strength-reduced (`add R, 0x134` per step) against an index
+  multiplied (`imul R, R, 0x134`);
+- a sign-bit test written `and 0x80000000; je` against `test; jns`, or a
+  word read against a masked dword read;
+- the link-time convention of a `conv` row (`ret` against `ret 0xc`).
+
+What it does not see: anything the walk cannot pair (it reports a CONTROL
+difference and stops that path), loop-carried values (each segment is read
+on its own), and stores through pointers it cannot tell apart.
