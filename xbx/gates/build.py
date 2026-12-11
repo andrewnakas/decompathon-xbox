@@ -59,7 +59,7 @@ def link(project, obj, unit, placement, discarded=()):
                 raise LinkError(f'{block.name} was never given an address')
             continue
         base = placement[block.key]
-        data = bytearray(block.data)
+        data = bytearray(block.data or bytes(block.size if block.section.is_bss else 0))   # file-static: zeros
         for r in block.relocations:
             k = r.offset - block.start
             addend = struct.unpack_from('<i', data, k)[0]
@@ -113,6 +113,8 @@ def run(project):
             report.problem(unit.path, 'its function does not cover its row of the function table')
             continue
         for base, blob in pieces:
+            if base in v.riders:                 # a callee's body: its own unit counts it
+                continue
             home = image.section_at(base)
             if home is not None and home.name in project.code_sections:
                 code += len(blob)

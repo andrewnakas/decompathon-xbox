@@ -58,6 +58,13 @@ itself. Nothing is declared in a side file, and nothing can be misdeclared.
   reference to one must agree on it, and its contents are compared there.
 - Anything in the object that cannot be verified this way fails the unit: named
   global data, dynamic initialisers, a second function riding along.
+- Two exceptions are verified like the rest. File-static data (`static`, not
+  global) is placed where retail's references put it and compared there (zeros
+  for uninitialised data); one named `data_XXXXXXXX` must sit at that address.
+  A rider, the body of a callee from the same source file, is allowed when it is
+  named `func_XXXXXXXX` for the one function-table row it lands on, that
+  function has its own unit in the matched tier, and its bytes equal retail's
+  there; it is credited to the callee's unit, not to the caller's.
 - A number that falls inside the image's address range without a relocation
   has to be declared a number (`/* const: 0x... */`); a hard-coded address used
   as memory is refused outright.

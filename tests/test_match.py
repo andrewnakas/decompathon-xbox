@@ -364,3 +364,89 @@ def test_data_a_function_keeps_in_its_own_code():
     project.data_in_code = [(0x11104, 0x11110)]
     v = verdict(project, obj, unit_for())
     assert v.ok, v.problems
+
+
+BSS = coff.UNINITIALIZED | 0xC0000000 | 0x00300000           # uninitialised data, read, write, align 4
+
+
+def static_case(name, storage=coff.CLASS_STATIC, at=0x30080, bss=True, value=b'\0\0\0\0'):
+    """A function that reads a `static` of its own: `mov eax, [name]; ret`, retail's reference at `at`."""
+    code = bytes.fromhex('a1 00000000 c3')
+    project = new_project({FUNC: len(code)})
+    project.image.write(FUNC, code[:1] + struct.pack('<I', at) + code[5:])
+    section = dict(name='.bss', data=bytes(4), flags=BSS) if bss else \
+        dict(name='.data', data=value, flags=cofftool.RDATA | 0x80000000)
+    obj = coff.Coff(cofftool.build(
+        [dict(name='.text', data=code, flags=cofftool.TEXT, comdat=1, relocs=[(1, name, coff.REL_DIR32)]), section],
+        [dict(name=FUNC_NAME, section=1, type=cofftool.FUNCTION),
+         dict(name=name, section=2, storage=storage)]))
+    return project, obj
+
+
+def test_file_static_data_is_placed_and_compared():
+    """Owner ruling: a unit may define `static` data. It is placed where retail's reference puts it and
+    compared there (uninitialised data with zeros); a global stays refused, and a data_ name must agree."""
+    project, obj = static_case('_data_00030080')
+    v = verdict(project, obj, unit_for())
+    assert v.ok, v.problems
+    assert ('_data_00030080', 0x30080, 4, 'data') in v.placed
+    blocks = {b.name: b for b in obj.blocks()}
+    assert (0x30080, bytes(4)) in build_gate.link(project, obj, unit_for(), v.placement)
+    project.image.write(0x30080, b'\1')                    # retail's variable starts non-zero
+    assert any('differs from retail' in p for p in verdict(project, obj, unit_for()).problems)
+    project, obj = static_case('_data_00030080', storage=coff.CLASS_EXTERNAL)
+    assert any('uninitialised global' in p for p in verdict(project, obj, unit_for()).problems)
+    project, obj = static_case('_data_00030040')            # named for another address
+    assert any('its name says 0x30040' in p for p in verdict(project, obj, unit_for()).problems)
+    project, obj = static_case('_count')                    # a plain local name: placed and compared all the same
+    assert verdict(project, obj, unit_for()).ok
+    blocks = {b.name: b for b in obj.blocks()}
+    assert blocks['_count'].key in verdict(project, obj, unit_for()).placement
+
+
+def test_initialised_file_static_data():
+    project, obj = static_case('_data_00030080', bss=False, value=b'\x2a\0\0\0')
+    assert any('differs from retail' in p for p in verdict(project, obj, unit_for()).problems)
+    project.image.write(0x30080, b'\x2a')
+    v = verdict(project, obj, unit_for())
+    assert v.ok, v.problems
+    project, obj = static_case('_data_00030080', storage=coff.CLASS_EXTERNAL, bss=False, value=b'\x2a\0\0\0')
+    assert any('defines a global' in p for p in verdict(project, obj, unit_for()).problems)
+
+
+def rider_case(tmp_path, name='?func_00012000@@YAXXZ', retail_body=b'\x33\xc0\xc3', matched=True):
+    """A caller and the body of its callee in one object (owner ruling: riders). The callee at CALLEE has a
+    unit of its own in the matched tier when `matched`."""
+    code = bytes.fromhex('e8 00000000 c3')                 # call callee; ret
+    body = bytes.fromhex('33 c0 c3')                       # xor eax, eax; ret
+    project = new_project({FUNC: len(code), CALLEE: len(body)})
+    project.matched_dir = str(tmp_path)
+    if matched:
+        (tmp_path / 'func_00012000.cpp').write_text('')
+    project.image.write(FUNC, code[:1] + struct.pack('<i', CALLEE - (FUNC + 5)) + code[5:])
+    project.image.write(CALLEE, retail_body)
+    obj = coff.Coff(cofftool.build(
+        [dict(name='.text', data=code, flags=cofftool.TEXT, comdat=1, relocs=[(1, name, coff.REL_REL32)]),
+         dict(name='.text', data=body, flags=cofftool.TEXT, comdat=1)],
+        [dict(name=FUNC_NAME, section=1, type=cofftool.FUNCTION),
+         dict(name=name, section=2, type=cofftool.FUNCTION)]))
+    return project, obj
+
+
+def test_a_rider_equal_to_its_matched_unit(tmp_path):
+    project, obj = rider_case(tmp_path)
+    v = verdict(project, obj, unit_for())
+    assert v.ok, v.problems
+    assert v.riders == [CALLEE] and v.covers == []          # credited to the callee's own unit
+    assert any('rides along' in n for n in v.notes)
+    project, obj = rider_case(tmp_path, retail_body=b'\x31\xc0\xc3')   # its bytes differ from retail's
+    assert any('differs from retail' in p for p in verdict(project, obj, unit_for()).problems)
+
+
+def test_a_rider_needs_its_name_and_its_matched_unit(tmp_path):
+    project, obj = rider_case(tmp_path, name='?helper@@YAXXZ')
+    project.shared_symbols['?helper@@YAXXZ'] = CALLEE
+    assert any('second function' in p for p in verdict(project, obj, unit_for()).problems)
+    project, obj = rider_case(tmp_path / 'none', matched=False)
+    assert any('matched unit' in p for p in verdict(project, obj, unit_for()).problems)
+    assert verdict(project, obj, unit_for(), strict=False).ok
