@@ -34,7 +34,7 @@ one variant at a time; one compile takes a second or two and little memory.
 
 | file | what |
 | --- | --- |
-| `xbx/workbench/cli.py` | the eight commands |
+| `xbx/workbench/cli.py` | the workbench commands |
 | `xbx/workbench/scorer.py` | one path: write the variant, compile and compare it (`match.check`), measure, record |
 | `xbx/workbench/asm.py` | one disassembler and one normaliser with masking levels |
 | `xbx/lockstep.py` | the lockstep instruction comparison |
@@ -43,7 +43,11 @@ one variant at a time; one compile takes a second or two and little memory.
 | `xbx/workbench/classify.py` | diagnosis: difference classes, register map, observations, side-by-side |
 | `xbx/workbench/corpus.py` | index of the retail code of every matched function |
 | `xbx/workbench/mutators.py`, `local_mutations.py`, `permute_lib.py` | source rewrites of a function body: the techniques below as enumerations, and random-sampled mutations |
-| `xbx/workbench/search.py` | beam search over those rewrites |
+| `xbx/workbench/levers.py` | rewrites taken from the levers the jsrf-decomp lanes found by hand |
+| `xbx/workbench/legal.py` | what review accepts: refuses a candidate that adds a banned form |
+| `xbx/workbench/equiv.py` | whether a rewrite does what its start does (symbolic paths: stores, calls, returns) |
+| `xbx/workbench/search.py` | beam search over those rewrites; `search-all` over a list |
+| `xbx/workbench/mine.py` | the kinds of source change that came with matches in ledgers |
 | `xbx/workbench/evidence.py` | retail's evidence outside the body: call-site argument setup, call sets, stack cells, global blocks |
 
 ## Variants
@@ -103,6 +107,8 @@ ADDR is hex, with or without `0x`.
 | `idiom ADDR [FILE]` | `xbx idiom 00011070` | each instruction only retail has, looked up in matched functions of the same owner: read their source for the spelling |
 | `exemplars ADDR [FILE]` | `xbx exemplars 00011070` | matched functions whose retail code contains retail's sequence at each divergent region, and the nearest matched functions overall |
 | `search ADDR [--start F] [--time-limit S] [--beam N] [--seed K] [--only m1,m2]` | `xbx search 00011070 --time-limit 600` | beam search over the source rewrites; improvements are reduced to the hunks that matter and written to `<XBX_OUT>/<addr>/search/` |
+| `search-all --list FILE [--budget S] [--workers N] [--wrap CMD]` | `xbx search-all --list park.txt --budget 300 --wrap 'memgate --need 1 --'` | one search per line of FILE (`ADDR [START_FILE]`), N at a time, then `<XBX_OUT>/search-all/summary.txt` (and `.json`): matches first, then by dist removed, with the best file and any hint that the difference is outside the body |
+| `mine --db DB [--db DB...] [--json OUT] [--top N]` | `xbx mine --db build/xbx/xbx.db` | every text in the ledgers paired with its nearest earlier text of the same function, each pair's change classified (statement order, declaration moved, compare flipped, local added or inlined, ...), the kinds ranked by the matches they came with, and the search mutators' success rates |
 | `callsites ADDR [--top N]`, `calls ADDR [FILE] [--window N]`, `frame ADDR [FILE]`, `blocks ADDR [FILE]` | `xbx calls 00011070` | retail's evidence outside the body: see [Strategies outside the body](#strategies-outside-the-body) |
 
 `xbx asm ADDR` prints the retail listing with nothing masked and each address named.
@@ -174,13 +180,49 @@ therefore in that brace style: carry the change into the unit by hand.
   `t9_width`, `t11_constref`, `t11_member_alias`, `sse_splat`, `loop_forms`,
   `loop_cursor`: the numbers are those of "Source techniques" below) and from
   mutations sampled at random (`up_*`: operand swaps, statement moves,
-  temporaries introduced and inlined, loop and branch forms, bare blocks,
-  parentheses). `--only` restricts the search to the mutators named.
+  temporaries introduced and inlined, loop and branch forms) and from the
+  levers of `levers.py` (`split_expr`, `merge_expr`, `fold_init`,
+  `swap_operands`, `swap_stores`, `else_unwrap`, `else_wrap`, `return_chain`,
+  `tail_into_arms`, `tail_out_of_arms`, `mask_split`, `case_order`, `unroll`,
+  `post_increment`, `signedness`, `decl_order`, `if_to_switch`). `--only`
+  restricts the search to the mutators named.
+- Each candidate must pass two checks before it is compiled. `legal.py`
+  refuses what review would refuse when the candidate has more of it than the
+  start: `goto`, `volatile`, inline asm, `naked`, `noinline`, `#pragma`,
+  static data, bare `{}` blocks, redundant parentheses, alias temporaries (a
+  new local set to a bare name, a one-use reference or pointer), a dropped
+  call or store, a statement written twice, a statement that does nothing.
+  `equiv.py` runs the start and the candidate symbolically along every path
+  (locals replaced by their values, memory reads tagged by what was stored
+  before them) and compares, for every assignment of the conditions, the
+  stores, the calls with their arguments and the return value; a candidate
+  it shows to differ is refused (`refused as not equivalent` in the log).
+  Loops are compared as opaque effects except short constant ones, which are
+  unrolled. A body it cannot read is not checked.
+- Mutators start from priors taken from `xbx mine` over the jsrf-decomp
+  ledgers (statement order, declaration moves, compare flips and operand
+  swaps came with the most matches on their own).
+- Candidates that change a line whose code differs are drawn first: a second
+  compile with `/FAsc` gives each source line's offsets, and the differing
+  regions of the aligned listings (code before any switch table) name the
+  lines.
+- At the start the search reads retail's call evidence (as `xbx calls`) and
+  prints a `HINT:` when a callee is called a different number of times, a call
+  is set up in another order, or most of the difference is next to calls:
+  see [Strategies outside the body](#strategies-outside-the-body).
 - Each candidate is scored through the ledger with origin `search:<mutator>`.
   The mutators are weighted by the classes and observations of the starting
   diff and by how often each has improved its parent across every function in
   the ledger.
-- The beam keeps the N best bodies by (match, `dist`, `sem`, `lock`). Every
+- The beam keeps the N best bodies by (match, `cdist`, `csem`, `dist`, `sem`,
+  `lock`). `cdist` and `csem` are `dist` and `sem` over the code before the
+  first switch table: a jump table or byte map decodes as instructions
+  (`jg ADDR`, `adc al, [eax]`) and its relocated entries differ until the
+  function matches, which no rewrite of the body changes.
+- Each round compiles its candidates in one `cl.exe` run (up to 16 sources,
+  grouped by flags; about 0.01 s a source against 0.1 s alone) and puts each
+  object in the object cache under the key a single compile would use; the
+  objects are byte-identical. Every
   improvement is ablated back toward the start (each changed hunk reverted
   alone, kept reverted when the result is no worse) and written to
   `search/best_NNNN.cpp` with a line in `search/log.txt`. `lock_NNNN.cpp` is a
@@ -276,6 +318,37 @@ address, `__noop` and pass-through inline helpers all leave MSVC 7.1's
 register allocation as it was (it never counts them as uses), and large
 permutation searches over already accepted spellings stop finding anything
 long before the last functions.
+
+## What the ledgers say (`xbx mine`)
+
+Over the three jsrf-decomp lane ledgers (December 2026: 10394 pairs of a text
+and its nearest earlier text, 600 of them reaching a match, 850 functions),
+the kinds of change that came with matches, with in brackets the matches
+where that kind was the only change:
+
+| kind | matches | alone |
+| --- | ---: | ---: |
+| an expression rewritten (another test, index or mask form) | 160 | 19 |
+| a local added | 129 | 2 |
+| a member or array reached another way | 105 | 15 |
+| a statement added | 94 | 2 |
+| a declaration outside the body changed | 88 | 0 |
+| a value read through an existing local | 86 | 1 |
+| a local inlined | 80 | 9 |
+| statements reordered | 76 | 54 |
+| a local removed | 67 | 0 |
+| a statement removed | 67 | 4 |
+| a branch reshaped (else, early exit) | 66 | 0 |
+| a type changed | 37 | 5 |
+| signedness | 35 | 0 |
+| a declaration moved | 32 | 20 |
+| a loop's form | 32 | 0 |
+
+Statement order and declaration position are what most often finishes a
+function by itself. The search mutators, over about 470,000 tries recorded in
+those ledgers, improved their parent rarely (ablation 3%, tail duplication
+1.2%, inlining a temporary 0.9%, the rest below); that is what the priors and
+the levers above are for.
 
 ## The ledger
 
