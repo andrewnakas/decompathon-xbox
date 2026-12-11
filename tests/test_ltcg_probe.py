@@ -30,3 +30,10 @@ def test_a_mixed_sbb_still_reads():
 def test_a_register_moved_onto_itself_is_a_no_op():
     assert reads('8bffc3') == set()                 # mov edi, edi; ret
     assert reads('8bff8b4704c3') == {'edi'}         # mov edi, edi; mov eax, [edi+4]: the second is a read
+
+
+def test_a_register_loaded_with_its_own_address_is_a_no_op():
+    assert reads('8d9b00000000c3') == set()         # lea ebx, [ebx+0] (6-byte padding); ret
+    assert reads('8d1bc3') == set()                 # lea ebx, [ebx]; ret
+    assert reads('8d5b04c3') == {'ebx'}             # lea ebx, [ebx+4]: a real read
+    assert reads('8d9b000000008b4304c3') == {'ebx'} # padding, then mov eax, [ebx+4]: the second is a read
