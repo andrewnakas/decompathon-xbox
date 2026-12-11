@@ -504,3 +504,17 @@ def test_found_flag_inside_a_loop_and_not_past_a_local_of_its_arm():
     assert out and all(equiv.equivalent(body, b)[0] is True for b in out)   # the dead flag does not split paths
     local = '\n    if (c)\n    {\n        T *t = get();\n        use(t);\n    }\n'
     assert not bodies(levers.found_flag, local)
+
+
+def test_equiv_keeps_few_summaries_and_the_start_stays_cached():
+    # a search compares many one-off candidates with one start: a big cache of ~30 MB summaries ran a
+    # search of 0x131720 out of its 2 GB memgate cap (round 58); the start must still be a cache hit
+    assert equiv._summary.cache_info().maxsize <= 16
+    equiv._summary.cache_clear()
+    start = 'int x = a;\nif (x) {\n    f();\n}\nreturn x;'
+    for k in range(40):
+        equiv.equivalent(start, start.replace('return x;', 'return x + %d - %d;' % (k, k)))
+    assert equiv._summary.cache_info().currsize <= equiv.SUMMARY_CACHE
+    hits = equiv._summary.cache_info().hits
+    equiv.equivalent(start, start.replace('f();', 'f(); ;'))
+    assert equiv._summary.cache_info().hits > hits

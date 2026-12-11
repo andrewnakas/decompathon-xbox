@@ -1628,7 +1628,13 @@ class Fork(Exception):
         self.vs = vs
 
 
-@functools.lru_cache(maxsize=256)
+# A search compares every candidate with one start, and never scores a text twice: the start is the
+# only summary worth keeping. A summary of a long body with many paths takes ~30 MB (0x131720: 1158
+# paths), so 256 of them filled a 2 GB memgate cap within two minutes of a search.
+SUMMARY_CACHE = 8
+
+
+@functools.lru_cache(maxsize=SUMMARY_CACHE)
 def _summary(body, types, facts):
     try:
         return summary_uncached(body, types, facts), None
