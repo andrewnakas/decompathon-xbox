@@ -424,9 +424,18 @@ def summarise_sites(sites, callee_pops=None):
 
 # ------------------------------------------------------------------ call sets
 
+UNRESOLVED = 'unresolved'     # the target of a call whose relocation the match could not resolve
+
+
 def calls(ins):
-    """[(index, target)] of direct calls (target None for an indirect call)."""
-    return [(k, direct_target(i)) for k, i in enumerate(ins) if i.mnemonic == 'call']
+    """[(index, target)] of direct calls (target None for an indirect call, UNRESOLVED for a call to the
+    next instruction: ours, when the object's relocation names a symbol with no address)."""
+    out = []
+    for k, i in enumerate(ins):
+        if i.mnemonic == 'call':
+            t = direct_target(i)
+            out.append((k, UNRESOLVED if t is not None and t == i.address + i.size else t))
+    return out
 
 
 def call_set(x, y, ops, window=8):

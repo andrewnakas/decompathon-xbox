@@ -198,6 +198,8 @@ class Search:
         found = evidence.call_set(rx, ry, ops)
         differing = len(evidence.differing_retail(ops))    # what blame counts: retail's side, each once
         notes = []
+        if found.pop(evidence.UNRESOLVED, None):
+            notes.append('ours calls a symbol with no address (the problems name it): fix that first')
         for t, e in found.items():
             name = f'{t:08X}' if t is not None else 'an indirect call'
             if e['retail'] != e['ours']:

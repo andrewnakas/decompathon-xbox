@@ -339,6 +339,8 @@ def _sides(addr, path):
 def _name(project, a):
     if a is None:
         return '(indirect)'
+    if a == evidence.UNRESOLVED:
+        return '(no address)'
     row = project.rows.get(a)
     if row is not None:
         return f'func_{a:08X}'
@@ -406,13 +408,17 @@ def cmd_calls(a):
         print('no calls on either side')
         return
     rank = sorted(found.items(), key=lambda kv: (-(kv[1]['retail'] != kv[1]['ours']), -kv[1]['blame'],
-                                                  kv[0] or 0))
+                                                  kv[0] if isinstance(kv[0], int) else 0))
     print(f'{"target":<16} retail ours  differing-around  setup')
     for t, e in rank:
         print(f'{_name(project, t):<16} {e["retail"]:>6} {e["ours"]:>4}  {e["blame"]:>16}  {e["setup"]}')
     print()
     for t, e in rank:
         n = _name(project, t)
+        if t == evidence.UNRESOLVED:
+            print(f'- ours calls {e["ours"]}x a symbol the match gives no address (the problems of `xbx score` name '
+                  'it): declare it as the tree does, or map it, before reading anything else here.')
+            continue
         if t is None:
             if e['setup'] == 'order':
                 print('- an indirect call (a virtual or a function pointer) is set up with retail\'s instructions in '
@@ -432,7 +438,7 @@ def cmd_calls(a):
         if e['setup'] == 'order':
             print(f'- {n}: the instructions setting up a call are retail\'s, in another order: the argument order '
                   f'of the call (see `xbx callsites {t:08X}`) or of an expression inside it.')
-    top = [(t, e) for t, e in rank if t is not None and e['retail'] and e['ours'] and e['blame']]
+    top = [(t, e) for t, e in rank if isinstance(t, int) and e['retail'] and e['ours'] and e['blame']]
     if top:
         t, e = max(top, key=lambda kv: kv[1]['blame'])
         print(f'- most differing instructions around the calls of {_name(project, t)} ({e["blame"]}): when the body '

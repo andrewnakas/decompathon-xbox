@@ -131,6 +131,16 @@ def test_call_set_flags_argument_setup_in_another_order():
     assert s[a]['blame'] >= 1
 
 
+def test_call_set_names_a_call_ours_could_not_resolve():
+    a = 0x12000
+    retail = code(lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('e800000000'), bytes.fromhex('c3'))       # relocation left unfilled
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    assert s[evidence.UNRESOLVED]['ours'] == 1 and s[a]['ours'] == 0
+    assert not any(isinstance(t, int) and t > a for t in s)          # not a call to the next instruction
+
+
 def test_call_set_counts_each_differing_instruction_once():
     # two calls of one callee whose windows overlap: the differing instruction between them is one
     a = 0x12000
