@@ -21,22 +21,35 @@ from . import bisim
 
 
 def _bias(side, before):
-    """The value the index had subtracted before the table jump (`dec R`, `sub R, N`, `add R, -N`), or 0."""
-    for p in reversed(before[-4:]):
+    """The value subtracted from the switch value before the bound test (`dec R`, `sub R, N`, `add R, -N`,
+    `lea R, [X - N]` writing the register the last `cmp R, ...` tests), or 0."""
+    window = before[-10:]
+    cmp_at = next((k for k in range(len(window) - 1, -1, -1) if side.insn(window[k]).mnemonic == 'cmp'), None)
+    if cmp_at is None or side.insn(window[cmp_at]).operands[0].type != x86.X86_OP_REG:
+        return 0
+    reg = side.insn(window[cmp_at]).operands[0].reg
+    for p in reversed(window[:cmp_at]):
         i = side.insn(p)
+        if not i.operands or i.operands[0].type != x86.X86_OP_REG or i.operands[0].reg != reg:
+            continue
         if i.mnemonic == 'dec':
             return 1
         if i.mnemonic in ('sub', 'add') and len(i.operands) == 2 and i.operands[1].type == x86.X86_OP_IMM:
             v = i.operands[1].imm & 0xFFFFFFFF
             v = v - (1 << 32) if v >= 0x80000000 else v
             return v if i.mnemonic == 'sub' else -v
+        if i.mnemonic == 'lea' and i.operands[1].mem.index == 0:
+            return -i.operands[1].mem.disp
+        if i.mnemonic in ('mov', 'movzx', 'movsx', 'and'):
+            return 0
+        return 0
     return 0
 
 
 def switches(side):
     """[(offset of the table jump, bias, [target offset of case 0, 1, ...])] in code order. The code is
     decoded linearly up to the first table."""
-    out, before, off, stop = [], [], 0, side.size
+    out, before, off, stop, starts = [], [], 0, side.size, []
     while off < stop:
         try:
             i = side.insn(off)
@@ -63,8 +76,16 @@ def switches(side):
                             stop = min(stop, b.local)
                         break
                 out.append((off, _bias(side, before), entries))
+                starts.append((t.local if t is not None else None, bound is not None))
         before.append(off)
         off += i.size
+    # a table read without a bound runs until its entries stop, which can be inside the next table
+    tables = sorted(t for t, _ in starts if t is not None)
+    for k, (t, bounded) in enumerate(starts):
+        later = [u for u in tables if t is not None and u > t]
+        if not bounded and later:
+            o, b, entries = out[k]
+            out[k] = (o, b, entries[:(later[0] - t) // 4])
     return out
 
 
