@@ -24,8 +24,24 @@ SEARCH_TOOL_TIMEOUT = 30  # seconds one compiler run may take during a search (X
 NUMBERS = ('match', 'lock', 'dist', 'sem', 'frame', 'first')
 
 
+# prior weight per mutator from `xbx mine` over the jsrf-decomp lanes' ledgers (2026-12): the kinds of change
+# that came with matches, clean (the change alone) first: statement order 54, declaration moves 20, rewrites of
+# a test 24, compare flips 11, operand swaps 10, then locals named or inlined, branch shapes, return blocks,
+# loop forms, types and signedness, case order, split expressions. Multiplies the class weights below.
+PRIORS = dict(swap_stores=3.0, up_reorder=1.5, up_move_statement=1.5, up_reorder_fields=1.5, t4_decl_move=2.5,
+              decl_order=2.0, swap_operands=2.0, up_swap_operands=1.0, up_zero_compare=1.5, signedness=1.5,
+              t9_width=1.2, up_inline_local=1.5, up_inline_temp=1.5, up_introduce_temp=1.2, t4_arg_local=1.5,
+              t4_member_local=1.5, t7_base=1.5, else_wrap=1.5, else_unwrap=1.5, up_swap_if_else=1.5,
+              return_chain=2.0, if_to_switch=1.5, mask_split=1.5, tail_into_arms=2.0, tail_out_of_arms=2.0,
+              t5_tail_dup=1.5, up_single_exit=1.2, up_early_return=1.2, loop_forms=1.2, unroll=1.5,
+              up_do_while=1.0, case_order=2.0, split_expr=2.0, merge_expr=1.5, up_split_decl=1.0,
+              up_ternary=1.2, up_chain_assign=1.2, post_increment=1.5, up_redundant_cast=0.3,
+              t11_member_alias=0.3, t11_constref=0.3, t2_byref=0.5, t1_inplace=0.5)
+
+
 class State:
-    __slots__ = ('body', 'text', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'exhausted')
+    __slots__ = ('body', 'text', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'exhausted',
+                 'targets')
 
     def __init__(self, body, text, v, flags, path, order):
         self.body, self.text, self.v = body, text, v
@@ -33,6 +49,7 @@ class State:
         self.key = metrics.key(v)
         self.flags, self.path, self.order = flags, path, order
         self.expanded, self.pending, self.exhausted = 0, None, False
+        self.targets = None       # body lines whose code differs from retail's (Search.targets)
 
 
 def fmt(v):
@@ -84,6 +101,7 @@ class Search:
         self.refused = collections.Counter()      # candidates the equivalence check refused, per mutator
         self.per_round = 12                         # candidates compiled together (one cl.exe run)
         self.checked = True                         # whether the start can be read by equiv
+        self.region = True                          # draw candidates in differing regions first
         self.compiles = 0
         self.written = 0
         self.deadline = 0
@@ -117,7 +135,7 @@ class Search:
         w = {}
         for m in self.mutators:
             n = m.__name__
-            base = 0.5 if n.startswith('up_') else 1.0
+            base = (0.5 if n.startswith('up_') else 1.0) * PRIORS.get(n, 1.0)
             for c in classes:
                 base += mutators.CLASS_WEIGHTS.get(c, {}).get(n, 1) - 1
             for key, table in mutators.HINT_WEIGHTS.items():
@@ -154,9 +172,63 @@ class Search:
         return self.pool[st.hash]
 
     # ---------------------------------------------------------------- neighbours
+    def targets(self, st):
+        """Lines of st's body whose instructions are in a region that differs from retail
+        (aligned listings, code before the switch tables), from the compiler's listing."""
+        if st.targets is not None or not self.region:
+            return st.targets or set()
+        st.targets = set()
+        try:
+            from . import asm
+            verdict, v = scorer.examine(self.addr, st.text, origin='search:start', keep=False)
+            if 'error' in v or v.get('match'):
+                return st.targets
+            row = self.project.rows.get(self.addr)
+            theirs = metrics.retail_bytes(verdict, row['_size'] if row else None)
+            t_end = metrics._code_end(theirs, self.addr)
+            data = asm.strip_pad(verdict.ours)
+            o_end = metrics._ours_code_end(data, verdict.mask)
+            x = asm.decode(theirs[:t_end], self.addr, floor=self.project.image.base)
+            y = asm.ours(data[:o_end], {o for o in verdict.mask if o < o_end}, self.project.image.base)
+            offs = set()
+            for op, i1, i2, j1, j2 in metrics.aligned(x, y):
+                if op == 'equal':
+                    continue
+                for j in range(j1, max(j2, j1 + 1)):
+                    if y:
+                        offs.add(y[min(j, len(y) - 1)].off)
+            lm = scorer.line_map(self.addr, st.text)
+            if not lm:
+                return st.targets
+            s0, _ = mutators.function_body(st.text, self.addr)
+            first = st.text[:s0].count('\n') + 1           # line (from 1) holding the body's opening brace
+            for off in offs:
+                cands = [l for o, l in lm if o <= off]
+                if cands:
+                    st.targets.add(cands[-1] - first)
+        except Exception as e:  # noqa: BLE001
+            self.log(f'   no region map: {str(e)[-160:]}')
+        return st.targets
+
+    @staticmethod
+    def touches(a, b, targets):
+        """Whether the lines that differ between bodies a and b (as line lists) meet a target line."""
+        if not targets:
+            return False
+        n = min(len(a), len(b))
+        p = 0
+        while p < n and a[p] == b[p]:
+            p += 1
+        q = 0
+        while q < n - p and a[-1 - q] == b[-1 - q]:
+            q += 1
+        return any(p - 2 <= t <= len(a) - q + 1 for t in targets)
+
     def neighbours(self, st):
         if st.pending is None:
             st.pending = {}
+            targets = self.targets(st)
+            lines = st.body.split('\n')
             for m in self.mutators:
                 if self.w.get(m.__name__, 0) <= 0:
                     continue
@@ -173,6 +245,8 @@ class Search:
                         continue
                     keep.append((body, note))
                 self.rng.shuffle(keep)
+                if targets:     # candidates that change a line of a differing region are drawn first (pop takes the end)
+                    keep.sort(key=lambda bn: self.touches(lines, bn[0].split('\n'), targets))
                 if keep:
                     st.pending[m.__name__] = keep
         return st.pending

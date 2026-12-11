@@ -288,3 +288,57 @@ def prefetch(addr, texts):
                     if os.path.exists(p):
                         os.remove(p)
     return done
+
+
+# ---------------------------------------------------------------- where the code of a line is
+
+_LINE = re.compile(r'^; (\d+)\s+:')
+_CODE = re.compile(r'^  ([0-9a-f]{5})\t')
+
+
+def line_map(addr, text):
+    """[(offset, line)] of the function in a variant: where the code of each source line
+    starts (lines counted from 1 in text), read from the compiler's listing (/FAsc). The
+    listing is made by its own compile; the object it makes is not used. [] when the
+    listing gives nothing."""
+    import shutil, tempfile
+    project, compiler, _ = session()
+    unit = units.parse(text, variant_path(addr, 'listing'), addr)
+    flags = match.unit_flags(project, unit) + ['/I' + d for d in header_dirs()]
+    os.makedirs(os.path.join(project.out, 'cache'), exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix='xbxlst', dir=os.path.join(project.out, 'cache'))
+    ext = os.path.splitext(project.unit_glob)[1] or '.cpp'
+    src = os.path.join(project.workdir(addr), f'l{os.getpid()}{ext}')
+    try:
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write(text)
+        args = ['/nologo', '/c', *flags, *('/I' + os.path.abspath(i) for i in project.includes), '/FAsc', src]
+        code, _ = compiler.run('cl.exe', args, cwd=tmp, check=False)
+        cod = os.path.join(tmp, f'l{os.getpid()}.cod')
+        if not os.path.exists(cod):
+            return []
+        with open(cod, encoding='latin-1') as f:
+            lines = f.read().split('\n')
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if os.path.exists(src):
+            os.remove(src)
+    name = f'func_{addr:08X}'.lower()
+    out, inside, cur = [], False, None
+    for l in lines:
+        if not inside:
+            if ' PROC ' in l and name in l.lower():
+                inside = True
+            continue
+        if ' ENDP' in l:
+            break
+        m = _LINE.match(l)
+        if m:
+            cur = int(m.group(1))
+            continue
+        m = _CODE.match(l)
+        if m and cur is not None:
+            off = int(m.group(1), 16)
+            if not out or out[-1][1] != cur:
+                out.append((off, cur))
+    return out

@@ -186,7 +186,7 @@ def split_expr(body, cx):
             continue
         # x must not be read by the operand that moves into the second statement, nor by an index of x
         names = {lhs.strip()} | {_lhs_root(lhs)}
-        if any(_reads(right, n) for n in names) or any(_reads(left, n) for n in names if n == lhs.strip() and not d):
+        if any(_reads(right, n) for n in names):
             continue
         if M.has_call(right) and M.has_call(left):
             continue        # the order of the two calls would not change, but keep it simple
@@ -344,6 +344,59 @@ def swap_operands(body, cx):
                 continue
             new = m.lines[:i] + [new_line] + m.lines[i + 1:]
             out.append(('\n'.join(new), f'line {i}: {lt} {x} {rt} -> {rt} {nx} {lt}', ()))
+    return out
+
+
+def _prec_of(expr):
+    ops, t = top_ops(expr)
+    if ops is None:
+        return 0
+    return min((PREC[o] for _, o in ops), default=99)
+
+
+def fold_init(body, cx):
+    """T x = e; x = f(x);  ->  T x = f(e);   (x read once in f, e needing no parentheses there), and
+    x = e; x = f(x); likewise. The reverse of split_expr's first half, for a value built in two steps."""
+    m, out = M.Model(body), []
+    for i in range(len(m.lines)):
+        if not m.starts_statement(i) or m.statement_end(i) != i:
+            continue
+        c1 = M.code(m.lines[i])
+        d = DECL_INIT.match(c1)
+        a = None if d else ASSIGN.match(c1)
+        if d:
+            name = d.group('decl').split()[-1].lstrip('*')
+            head, e, ind = d.group('decl'), d.group('rhs').strip(), d.group('ind')
+        elif a and re.fullmatch(r'[A-Za-z_]\w*', a.group('lhs').strip()):
+            name = head = a.group('lhs').strip()
+            e, ind = a.group('rhs').strip(), a.group('ind')
+        else:
+            continue
+        j = m.next_sig(i)
+        if j >= len(m.lines) or not m.starts_statement(j) or m.statement_end(j) != j:
+            continue
+        g = ASSIGN.match(M.code(m.lines[j]))
+        if not g or g.group('lhs').strip() != name:
+            continue
+        f = g.group('rhs')
+        uses = list(re.finditer(r'(?<![\w.>])%s\b' % re.escape(name), f))
+        if len(uses) != 1 or M.has_call(e) and M.has_call(f):
+            continue
+        # e goes where x stood: it must bind at least as tight as whatever is around x
+        pe = _prec_of(e)
+        if pe < 99:
+            ft = _toks(f)
+            k = [n for n, x in enumerate(ft) if x == name]
+            if len(k) != 1:
+                continue
+            k = k[0]
+            around = [ft[k - 1] if k else None, ft[k + 1] if k + 1 < len(ft) else None]
+            near = [PREC.get(x, 0) for x in around if x in PREC]
+            if near and (pe < max(near) or (pe == max(near) and around[0] in PREC)):
+                continue
+        new_rhs = f[:uses[0].start()] + e + f[uses[0].end():]
+        new = m.lines[:i] + [f'{ind}{head} = {new_rhs.strip()};'] + m.lines[i + 1:j] + m.lines[j + 1:]
+        out.append(('\n'.join(new), f'lines {i}-{j}: {name} built in one statement', ()))
     return out
 
 
@@ -854,5 +907,5 @@ def if_to_switch(body, cx):
     return out
 
 
-LEVERS = [split_expr, merge_expr, swap_operands, swap_stores, else_unwrap, else_wrap, return_chain, tail_into_arms,
+LEVERS = [split_expr, merge_expr, fold_init, swap_operands, swap_stores, else_unwrap, else_wrap, return_chain, tail_into_arms,
           tail_out_of_arms, mask_split, case_order, unroll, post_increment, signedness, decl_order, if_to_switch]
