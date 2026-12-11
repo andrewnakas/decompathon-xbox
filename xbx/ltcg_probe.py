@@ -49,6 +49,10 @@ def entry_register_args(md, code, va):
         if ins.mnemonic == 'mov' and len(ops) == 2 and ops[0].type == ops[1].type == x86.X86_OP_REG \
                 and ops[0].reg == ops[1].reg:
             continue                    # mov edi, edi: a two-byte no-op (padding), neither a read nor a write
+        if ins.mnemonic == 'lea' and len(ops) == 2 and ops[0].type == x86.X86_OP_REG \
+                and ops[1].type == x86.X86_OP_MEM and ops[1].mem.base == ops[0].reg \
+                and ops[1].mem.index == 0 and ops[1].mem.disp == 0:
+            continue                    # lea ebx, [ebx]: alignment padding, neither a read nor a write
         if ins.mnemonic == 'push' or overwrites(ins.mnemonic, ops):
             read = set()
         used = (read & WATCH) - written
