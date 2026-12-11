@@ -17,7 +17,7 @@ read is skipped, never guessed, and the compiler rejects what slips through
 Derived from the h2m workbench of the halo2-decompiled project (GPL-3.0-or-later).
 """
 import collections, functools, random, re
-from . import local_mutations, permute_lib as permute
+from . import legal, local_mutations, permute_lib as permute
 
 KEYWORDS = permute.KEYWORDS | {'sizeof', 'static_cast', 'reinterpret_cast', 'const_cast'}
 JUMP = re.compile(r'^(return\b|continue\s*;|break\s*;|goto\b|throw\b)')
@@ -37,6 +37,20 @@ HELPERS = {
               'template <class T> static __forceinline T const &value_{va}(T const &member)\n'
               '{{\n\treturn member;\n}}\n'),
 }
+
+
+# library functions a mutator may call (the fill levers): declared before the function when the unit does not
+DECLARATIONS = {
+    'memset': 'extern "C" void *memset(void *destination, int value, unsigned int size);\n',
+    'memcpy': 'extern "C" void *memcpy(void *destination, const void *source, unsigned int size);\n',
+}
+
+
+def declares(cx, name):
+    """Whether the unit (or a header it includes) declares the library function name."""
+    text = getattr(getattr(cx, 'context', None), 'text', '') or ''
+    return re.search(r'\b%s\s*\(\s*(?:void|const|unsigned|int|char)\b' % name, text) is not None or \
+        re.search(r'#\s*include\s*[<"](?:string|memory)\.h[>"]', text) is not None
 
 
 def function_body(text, addr):
@@ -60,7 +74,8 @@ def with_helpers(text, addr, names):
     if not names:
         return text
     at = permute.function_span(text, addr)['head']
-    return text[:at] + ''.join(HELPERS[n].format(va=f'{addr:08x}') + '\n' for n in names) + text[at:]
+    return text[:at] + ''.join(DECLARATIONS[n] if n in DECLARATIONS else HELPERS[n].format(va=f'{addr:08x}') + '\n'
+                               for n in names) + text[at:]
 
 
 class Ctx:
@@ -1016,20 +1031,22 @@ def sampled(fn, samples=6):
 
 ENUMERATED = [t1_inplace, t2_byref, t4_decl_move, t4_arg_local, t4_member_local, t5_tail_dup, t7_base,
               t9_width, t11_constref, t11_member_alias, sse_splat, loop_forms, loop_cursor]
-ALL = ENUMERATED + [sampled(f) for f in SAMPLED]
+# bare blocks and redundant parentheses are refused by review (legal.py): not sampled
+BANNED = {'mut_wrap_block', 'mut_parenthesise'}
+ALL = ENUMERATED + [sampled(f) for f in SAMPLED if f.__name__ not in BANNED]
 NAMES = {f.__name__: f for f in ALL}
 
 # prior weight per mutator for each diagnosed class (classify.diagnose); default 1
 CLASS_WEIGHTS = {
     'regs': dict(t11_member_alias=2, sse_splat=1.5, t4_decl_move=3, t4_arg_local=3, t4_member_local=2, t11_constref=3, t7_base=2, t2_byref=1.5, loop_cursor=2,
-                 up_reorder=1.5, up_move_statement=1.5, up_wrap_block=1.5),
+                 up_reorder=1.5, up_move_statement=1.5),
     'schedule': dict(t11_member_alias=2, sse_splat=2, t4_decl_move=3, t4_arg_local=2, t4_member_local=2, t11_constref=2, t5_tail_dup=2,
-                     up_reorder=2, up_move_statement=2, up_parenthesise=1.5),
+                     up_reorder=2, up_move_statement=2),
     'semantic': dict(t1_inplace=3, t2_byref=2.5, t5_tail_dup=2.5, t4_member_local=2, t11_constref=2, t9_width=1.5,
                      loop_forms=2, t7_base=1.5, loop_cursor=2),
     'width': dict(t9_width=6),
-    'fold': dict(up_parenthesise=3, up_introduce_temp=2, up_inline_temp=2, t4_member_local=1.5),
-    'stack': dict(up_wrap_block=3, up_hoist_decl=3, t4_decl_move=2, loop_forms=1.5),
+    'fold': dict(up_introduce_temp=2, up_inline_temp=2, t4_member_local=1.5),
+    'stack': dict(up_hoist_decl=3, t4_decl_move=2, loop_forms=1.5),
     'convention': {},
 }
 # weight factors per observation of the diagnosis (the keys of classify.hints)
@@ -1060,6 +1077,9 @@ def policy(body, start_body):
     unused = unused_locals(body) - unused_locals(start_body)
     if unused:
         return 'unused local ' + ','.join(sorted(unused)), []
+    why = legal.legal(body, start_body)
+    if why:
+        return why, []
     flags = []
     one = one_use_locals(body) - one_use_locals(start_body)
     if one:

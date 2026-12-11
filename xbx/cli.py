@@ -32,6 +32,11 @@ COMMANDS = {
     'calls':      ('xbx.workbench.cli', 'evidence: call targets retail against ours, and blame around calls'),
     'frame':      ('xbx.workbench.cli', 'evidence: stack cells retail against ours'),
     'blocks':     ('xbx.workbench.cli', 'evidence: globals reached through a base register (struct globals)'),
+    'search-all': ('xbx.workbench.cli', 'workbench: search every function of a list, ranked summary'),
+    'bisim':      ('xbx.workbench.bisim', 'workbench: walk retail and ours path by path; flag what differs in meaning'),
+    'objdis':     ('xbx.workbench.objdis', 'workbench: list the functions of a compiled scratch source or object'),
+    'cases':      ('xbx.workbench.cases', "workbench: switch case bodies in retail's order against ours"),
+    'mine':       ('xbx.workbench.mine', 'workbench: rank the source changes that unlocked matches in ledgers'),
 }
 WORKBENCH = {name for name, (module, _) in COMMANDS.items() if module == 'xbx.workbench.cli'}
 

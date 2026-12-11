@@ -8,10 +8,12 @@
     xbx exemplars ADDR [FILE]        matched functions containing retail's idiom at each divergent region
     xbx idiom ADDR [FILE]            each retail-only instruction looked up in matched code of the same owner
     xbx search ADDR                  structural beam search over the source mutators (workbench/search.py)
+    xbx search-all --list FILE       a search per function of a list, then a ranked summary
 
 Retail's evidence outside the body (workbench/evidence.py; docs/WORKBENCH.md, "Strategies outside the body"):
     xbx callsites ADDR               how every retail caller sets up this function's arguments
     xbx calls ADDR [FILE]            call targets retail against ours, and the differences around each call
+    xbx calls --all                  every non-matching unit whose call counts differ, one line each
     xbx frame ADDR [FILE]            stack cells retail against ours: locals the frame packer ordered differently
     xbx blocks ADDR [FILE]           globals one side reaches through a base register (a struct in the source)
 
@@ -272,6 +274,33 @@ def _pops(project):
     return pops
 
 
+_TREE_SYMBOLS = {}
+
+
+def tree_symbols():
+    """{decorated name: address} from every /* sym: */ line of the tree's units (both tiers; the first
+    line read wins) and the shared symbol table: names a unit uses without mapping them itself."""
+    project = scorer.session()[0]
+    key = project.root
+    if key not in _TREE_SYMBOLS:
+        from .. import units
+        out = {}
+        for tier in ('matched', 'nonmatching'):
+            for _, path in project.units(tier):
+                for m in units.SYM.finditer(scorer.read(path)):
+                    out.setdefault(m.group(1), int(m.group(2), 16))
+        out.update(project.shared_symbols)
+        _TREE_SYMBOLS[key] = out
+    return _TREE_SYMBOLS[key]
+
+
+def guessed(verdict):
+    """Names ours calls or uses whose address only retail's bytes at the same place gave (no mapping in the
+    unit, the shared table or any unit's sym line): what the listing shows there is retail's, not evidence."""
+    tree = tree_symbols()
+    return sorted(n for n in verdict.assumed if n not in tree)
+
+
 def linked_ours(verdict):
     """Our function's bytes as the linker would place them at retail's address: every relocation field
     holds the address its symbol resolved to (the field is left as it is when nothing resolves it), and
@@ -298,7 +327,11 @@ def linked_ours(verdict):
             if b is not None and b.key in verdict.placement:
                 target = verdict.placement[b.key] + offset - b.start + (0 if section_symbol else addend)
         else:
-            known = verdict.links.get(sym.name) or verdict.assumed.get(sym.name)
+            known = verdict.links.get(sym.name)
+            if known is None:
+                # a name the unit does not map: another unit's sym line, before the address the match took
+                # from retail at the same place (which would make a wrong callee look right)
+                known = tree_symbols().get(sym.name, verdict.assumed.get(sym.name))
             hit = units.placeholder(sym.name)
             known = known if known is not None else (hit[1] if hit else None)
             if known is not None:
@@ -336,8 +369,14 @@ def _sides(addr, path):
 
 
 def _name(project, a):
-    if a is None:
-        return '(indirect)'
+    if isinstance(a, evidence.Indirect):
+        if a.kind == 'global' or a.kind == 'table':
+            s = project.image.section_at(a.value)
+            if s is not None and s.name not in project.code_sections:
+                return f'[{a.kind} data_{a.value:08X}]'
+        return str(a)
+    if a == evidence.UNRESOLVED:
+        return '(no address)'
     row = project.rows.get(a)
     if row is not None:
         return f'func_{a:08X}'
@@ -398,24 +437,39 @@ def cmd_callsites(a):
 
 
 def cmd_calls(a):
+    if a.all:
+        return _calls_all(a)
+    if a.addr is None:
+        sys.exit('error: give ADDR, or --all')
     project = scorer.session()[0]
     verdict, v, rx, ry, ops = _sides(a.addr, source(a))
-    found = evidence.call_set(rx, ry, ops, a.window)
+    found = evidence.call_set(rx, ry, ops, a.window, code_target(project))
     if not found:
         print('no calls on either side')
         return
     rank = sorted(found.items(), key=lambda kv: (-(kv[1]['retail'] != kv[1]['ours']), -kv[1]['blame'],
-                                                  kv[0] or 0))
-    print(f'{"target":<16} retail ours  differing-around  setup')
+                                                  _name(project, kv[0])))
+    width = max(16, max(len(_name(project, t)) for t in found))
+    print(f'{"target":<{width}} retail ours  differing-around  setup')
     for t, e in rank:
-        print(f'{_name(project, t):<16} {e["retail"]:>6} {e["ours"]:>4}  {e["blame"]:>16}  {e["setup"]}')
+        print(f'{_name(project, t):<{width}} {e["retail"]:>6} {e["ours"]:>4}  {e["blame"]:>16}  {e["setup"]}')
     print()
+    for name in guessed(verdict):
+        print(f'- {name}: nothing maps it (not the unit, the shared table or any unit\'s sym line), so its address '
+              'is the one retail has at the same place: calls of it agree with retail by construction.')
     for t, e in rank:
         n = _name(project, t)
-        if t is None:
+        if t == evidence.UNRESOLVED:
+            print(f'- ours calls {e["ours"]}x a symbol the match gives no address (the problems of `xbx score` name '
+                  'it): declare it as the tree does, or map it, before reading anything else here.')
+            continue
+        if isinstance(t, evidence.Indirect):
+            if e['retail'] != e['ours']:
+                print(f'- indirect {n}: called {e["retail"]}x by retail and {e["ours"]}x by ours: identical call '
+                      'blocks merged on one side and kept apart on the other, or a call through another slot.')
             if e['setup'] == 'order':
-                print('- an indirect call (a virtual or a function pointer) is set up with retail\'s instructions in '
-                      'another order: the argument order of that call, or of the expression that fetches its target.')
+                print(f'- indirect {n}: set up with retail\'s instructions in another order: the argument order '
+                      'of that call, or of the expression that fetches its target.')
             continue
         if e['retail'] and not e['ours']:
             print(f'- {n}: retail calls it {e["retail"]}x, ours never: our compile expanded it inline (its body '
@@ -431,11 +485,54 @@ def cmd_calls(a):
         if e['setup'] == 'order':
             print(f'- {n}: the instructions setting up a call are retail\'s, in another order: the argument order '
                   f'of the call (see `xbx callsites {t:08X}`) or of an expression inside it.')
-    top = [(t, e) for t, e in rank if t is not None and e['retail'] and e['ours'] and e['blame']]
+    top = [(t, e) for t, e in rank if isinstance(t, int) and e['retail'] and e['ours'] and e['blame']]
     if top:
         t, e = max(top, key=lambda kv: kv[1]['blame'])
         print(f'- most differing instructions around the calls of {_name(project, t)} ({e["blame"]}): when the body '
               f'around them already reads right, the callee\'s prototype is the suspect: `xbx callsites {t:08X}`.')
+
+
+def code_target(project):
+    """is_code for evidence.call_set: whether an address is in one of the image's code sections."""
+    def is_code(t):
+        sec = project.image.section_at(t)
+        return sec is not None and sec.name in project.code_sections
+    return is_code
+
+
+def call_gaps(found):
+    """[(target, retail count, ours count)] of the targets the two sides call a different number of times."""
+    return [(t, e['retail'], e['ours']) for t, e in found.items() if e['retail'] != e['ours']]
+
+
+def _calls_all(a):
+    """One line per non-matching unit whose call counts differ: the targets, retail/ours."""
+    import contextlib, io
+    project = scorer.session()[0]
+    items = [(addr, path) for addr, path in project.units('nonmatching')
+             if addr in project.rows]
+    shown = 0
+    for addr, path in items:
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                verdict, v, rx, ry, ops = _sides(addr, path)
+        except SystemExit as e:
+            print(f'{addr:08X} skipped: {str(e.code).splitlines()[-1].strip() if e.code else "no code"}')
+            continue
+        except ToolError as e:
+            print(f'{addr:08X} skipped: {str(e).splitlines()[0] if str(e) else "the compile failed"}')
+            continue
+        found = evidence.call_set(rx, ry, ops, a.window, code_target(project))
+        gaps = sorted(call_gaps(found), key=lambda g: _name(project, g[0]))
+        guess = guessed(verdict)
+        if gaps or guess:
+            shown += 1
+            total = lambda side: sum(e[side] for e in found.values())
+            print(f'{addr:08X} {total("retail")} {total("ours")} '
+                  + ' '.join(f'{_name(project, t)}:{r}/{o}' for t, r, o in gaps)
+                  + (f'  guessed: {" ".join(guess)}' if guess else ''))
+    print(f'{shown} of {len(items)} units call some target a different number of times (retail/ours), or use '
+          'a name only retail\'s bytes give an address; `xbx calls ADDR` reads one.')
 
 
 def cmd_frame(a):
@@ -502,12 +599,108 @@ def cmd_search(a):
     from . import search
     only = set(a.only.split(',')) if a.only else None
     try:
-        s = search.Search(known(a.addr), a.start, a.time_limit, a.beam, a.seed, only)
+        s = search.Search(known(a.addr), a.start, a.time_limit, a.beam, a.seed, only, also=a.also or (),
+                          ancestors=a.ancestors)
     except ValueError as e:
         sys.exit(f'error: {e}')
     best = s.run()
     if best is not None:
-        print(f'best: {search.fmt(best.v)}  (files and log in {show(s.out)})')
+        print(f'best: {s.show(best)}  (files and log in {show(s.out)})')
+
+
+def list_line(line):
+    """One line of a search-all list: ADDR [START_FILE [ALSO_FILE...]] -> (addr, start, [also])."""
+    parts = line.split()
+    return address(parts[0]), (parts[1] if len(parts) > 1 else None), parts[2:]
+
+
+def search_result(text):
+    """What a search's output says: start, best (with its tags), candidates, last file written, the
+    outside-the-body hint, declaration conflicts, and the last line when there is no result line."""
+    m = re.search(r'== done \S+: start (.*?) -> best (.*?) in (\d+)s, (\d+) candidates', text)
+    files = re.findall(r'^(?:\S+ )?(best_\d+\.\w+|flag_\d+\.\w+): ', text, re.M)    # the log file's lines start with the time
+    hint = re.search(r'HINT: (the difference points outside.*)', text)
+    conflicts = re.findall(r'^\s*CONFLICT: (.*)$', text, re.M)
+    r = dict(start=m.group(1) if m else None, best=m.group(2) if m else None,
+             candidates=int(m.group(4)) if m else 0, file=files[-1] if files else None,
+             note='', outside=hint.group(1) if hint else '', conflicts=conflicts)
+    if not m and re.search(r'^\S+: the start is already a MATCH', text, re.M):
+        r['start'] = r['best'] = 'MATCH' + (' CONFLICT' if conflicts else '')
+    elif not m:
+        r['note'] = (text.strip().splitlines() or ['no output'])[-1][:200]
+    return r
+
+
+def cmd_search_all(a):
+    """Works a park list: one search per address (each in its own process, up to --workers
+    at a time, each started through --wrap when given), then a ranked summary."""
+    import json, shlex, subprocess, time
+    from concurrent.futures import ThreadPoolExecutor
+    project = scorer.session()[0]
+    jobs = []
+    with open(a.list, encoding='utf-8') as f:
+        for line in f:
+            line = line.split('#')[0].strip()
+            if not line:
+                continue
+            addr, start, also = list_line(line)
+            if start is None and scorer.tree_unit(addr) is None:
+                print(f'{addr:08X}: no unit in the tree and no start file given; skipped', file=sys.stderr)
+                continue
+            jobs.append((addr, start, also))
+    out = os.path.join(project.out, 'search-all')
+    os.makedirs(out, exist_ok=True)
+    wrap = shlex.split(a.wrap) if a.wrap else []
+
+    def one(job):
+        addr, start, also = job
+        cmd = wrap + [sys.executable, '-m', 'xbx.cli', 'search', f'{addr:08X}', '--time-limit', str(a.budget)]
+        if start:
+            cmd += ['--start', start]
+        if also:
+            cmd += ['--also'] + also
+        t0 = time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=a.budget * 4 + 600)
+        text = p.stdout + p.stderr
+        with open(os.path.join(out, f'{addr:08X}.log'), 'w', encoding='utf-8') as f:
+            f.write(text)
+        r = search_result(text)
+        r.update(addr=f'{addr:08X}', seconds=round(time.time() - t0),
+                 file=os.path.join(project.workdir(addr), 'search', r['file']) if r['file'] else None)
+        print(f"{r['addr']}  {r['start'] or '-'}  ->  {r['best'] or r['note']}", flush=True)
+        return r
+
+    with ThreadPoolExecutor(max(1, a.workers)) as ex:
+        results = list(ex.map(one, jobs))
+
+    def rank(r):
+        b = r['best'] or ''
+        if b.startswith('MATCH'):
+            return (0, len(b))                  # a MATCH with no tag first
+        g = re.search(r'dist (\d+)', b)
+        g0 = re.search(r'dist (\d+)', r['start'] or '')
+        gain = (int(g0.group(1)) - int(g.group(1))) if g and g0 else 0
+        return (1, -gain, int(g.group(1)) if g else 10 ** 6)
+    results.sort(key=rank)
+    matches = [r for r in results if (r['best'] or '').startswith('MATCH')]
+    tagged = collections.Counter(t for r in matches for t in r['best'].split()[1:])
+    lines = [f'{len(results)} functions, {len(matches)} MATCH'
+             + ''.join(f', {n} of them {t}' for t, n in sorted(tagged.items()))
+             + f', budget {a.budget:.0f}s each', '']
+    if tagged:
+        lines += ['UNCHECKED: the equivalence check could not read the start, so only the text rules held the '
+                  'candidates back: read the MATCH against the start. CONFLICT: it declares an address otherwise '
+                  'than a matched unit (xbx match --strict refuses it).', '']
+    for r in results:
+        lines.append(f"{r['addr']}  {r['start'] or '-':>36}  ->  {r['best'] or r['note']}"
+                     + (f"   {show(r['file'])}" if r['file'] else '')
+                     + (f"\n          {r['outside']}" if r['outside'] else '')
+                     + ''.join(f"\n          CONFLICT: {c}" for c in r['conflicts']))
+    with open(os.path.join(out, 'summary.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+    with open(os.path.join(out, 'summary.json'), 'w', encoding='utf-8') as f:
+        json.dump(results, f, indent=1)
+    print('\n'.join([''] + lines + ['', f'summary in {show(os.path.join(out, "summary.txt"))}']))
 
 
 def parser():
@@ -539,10 +732,12 @@ def parser():
     q.add_argument('--top', type=int, default=30, help='call sites listed (default 30)')
     for name in ('calls', 'frame', 'blocks'):
         q = sub.add_parser(name)
-        q.add_argument('addr', type=address, metavar='ADDR')
+        q.add_argument('addr', type=address, metavar='ADDR', nargs='?' if name == 'calls' else None)
         q.add_argument('file', nargs='?', metavar='FILE', help='a variant file (default: the unit in the tree)')
         if name == 'calls':
             q.add_argument('--window', type=int, default=8, help='instructions counted before and after a call')
+            q.add_argument('--all', action='store_true',
+                           help='every non-matching unit: one line each where the call counts differ')
     q = sub.add_parser('search')
     q.add_argument('addr', type=address, metavar='ADDR')
     q.add_argument('--start', metavar='FILE', help='the unit to start from (default: the unit in the tree)')
@@ -550,13 +745,23 @@ def parser():
     q.add_argument('--beam', type=int, default=6, metavar='N')
     q.add_argument('--seed', type=int, default=0)
     q.add_argument('--only', help='comma-separated mutator names (workbench/mutators.py NAMES)')
+    q.add_argument('--also', nargs='+', metavar='FILE', help='more starting points (other drafts of the same unit)')
+    q.add_argument('--ancestors', type=int, default=4, metavar='N',
+                   help='also start from the N best variants of the function in the ledger (default 4)')
+    q = sub.add_parser('search-all')
+    q.add_argument('--list', required=True, metavar='FILE',
+                   help='one function per line: ADDR [START_FILE [ALSO_FILE...]] (the extra files go to --also); # starts a comment')
+    q.add_argument('--budget', type=float, default=300, metavar='S', help='seconds per function (default 300)')
+    q.add_argument('--workers', type=int, default=1, metavar='N', help='searches at a time (default 1)')
+    q.add_argument('--wrap', metavar='CMD', help="a command prefix for each search, e.g. a memory gate: "
+                   "--wrap 'memgate --need 1 --'")
     return p
 
 
 def main(argv=None):
     a = parser().parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        globals()['cmd_' + a.cmd](a)
+        globals()['cmd_' + a.cmd.replace('-', '_')](a)
     except (project_module.ProjectError, ToolError) as e:
         sys.exit(f'error: {e}')
     except BrokenPipeError:

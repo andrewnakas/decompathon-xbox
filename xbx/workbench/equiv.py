@@ -1,0 +1,1793 @@
+"""Whether a rewrite of a body still does what the start does (`xbx search`'s acceptance check).
+
+summary(body) runs the body symbolically along every path: each `if`, `&&`,
+`||`, `?:` and `switch` forks, and a path records the conditions it assumed,
+the stores to memory, the calls with their arguments and the value it
+returns. Locals are substituted by their values, so naming a value, splitting
+an expression across statements (`x = a; x += b;`), moving a declaration,
+duplicating a tail into both arms, chaining ifs with else, writing a ternary
+as an if/else or an `if (x == K)` as a one-case switch all give the same set
+of paths; dropping a store on one path, returning another value or passing
+another argument does not.
+
+Values are canonical expression trees: the operands of commutative operators
+sorted, `a > b` read as `b < a`, `x != 0` as `x` in a condition, numbers by
+value. A read of memory is tagged with the number of stores and calls before
+it on its path, so a read moved across a store to the same place, or across
+a call, is a different value. Members, globals, parameters: anything the body
+does not declare is memory. Loops are not unrolled (except a `for` from 0 to a
+constant of at most 8 whose counter the body does not write): a loop is one
+effect, the set of paths of its body (with the step), and every variable the
+loop writes is unknown after it.
+
+Library fills read as what they do: memset(p, 0, size) and memcpy(d, s, size)
+whose extent the text tells (sizeof the place, or N * sizeof(p[0])), a counted
+`for` that zeroes or copies elements, and a run of stores a[0] = 0 ... a[N-1] = 0
+are one form, so a zeroing loop, its memset, a per-row memset loop and the
+memset of the whole 2-D array compare equal. With Facts (the declared arrays and
+types of the unit) a whole-array sizeof is resolved, and in a condition
+`x & 0x80000000` on a signed 32-bit x is read as `x < 0`.
+
+equivalent(a, b) -> (True | False | None, why): None when either body uses
+something the reader does not handle (goto, labels, inline asm, ...).
+"""
+import functools, re
+
+TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9a-fA-F]+[uUlL]*|\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?'
+                   r'|\.\d+(?:[eE][-+]?\d+)?[fFlL]?|\d+(?:[eE][-+]?\d+)?[uUlLfF]*|[A-Za-z_]\w*|->|\+\+|--|<<=|>>=|<<|>>'
+                   r'|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|::|\S')
+BINARY = {'*': 13, '/': 13, '%': 13, '+': 12, '-': 12, '<<': 11, '>>': 11, '<': 10, '<=': 10, '>': 10, '>=': 10,
+          '==': 9, '!=': 9, '&': 8, '^': 7, '|': 6, '&&': 5, '||': 4}
+ASSIGN = {'=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='}
+COMMUTATIVE = {'*', '+', '&', '|', '^', '==', '!='}
+TYPE_WORDS = {'int', 'long', 'short', 'char', 'unsigned', 'signed', 'float', 'double', 'bool', 'void', 'const',
+              'struct', 'class', 'volatile', '__int64', 'enum', 'union'}
+STMT_WORDS = {'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'return', 'break', 'continue', 'goto',
+              'delete', 'new', 'throw', 'try', 'catch', 'sizeof', 'this', 'operator', 'static_cast',
+              'reinterpret_cast', 'const_cast', 'dynamic_cast', '__asm', '_asm'}
+MAX_PATHS = 4096
+
+
+class Unsupported(Exception):
+    pass
+
+
+class TooMany(Exception):
+    pass
+
+
+def strip_comments(text):
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+    return re.sub(r'//[^\n]*', '', text)
+
+
+def tokenize(text):
+    return TOKEN.findall(strip_comments(text))
+
+
+# ---------------------------------------------------------------- expressions
+
+def literal(t):
+    """A canonical number for a numeric token, else None."""
+    if re.fullmatch(r'0[xX][0-9a-fA-F]+[uUlL]*', t):
+        return ('num', int(re.sub(r'[uUlL]+$', '', t), 16))
+    if re.fullmatch(r'\d+[uUlL]*', t):
+        return ('num', int(re.sub(r'[uUlL]+$', '', t), 8 if len(t) > 1 and t[0] == '0' and t.rstrip('uUlL').isdigit() else 10))
+    if re.fullmatch(r'(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?[fFlL]?', t):
+        kind = 'f' if t[-1] in 'fF' else 'd'
+        return ('flt', float(t.rstrip('fFlL')), kind)
+    return None
+
+
+class Parser:
+    """Expression trees from tokens: ('num', v) ('flt', v, k) ('str', s) ('id', name) ('bin', op, a, b)
+    ('un', op, a) ('post', op, a) ('cast', type, a) ('call', f, args) ('mem', a, field, arrow) ('idx', a, i)
+    ('cond', c, a, b) ('asg', op, lhs, rhs) ('comma', a, b) ('sizeof', text) ('new', text)."""
+
+    def __init__(self, toks, types=()):
+        self.t, self.k, self.types = toks, 0, set(types)
+
+    def peek(self, d=0):
+        k = self.k + d
+        return self.t[k] if k < len(self.t) else None
+
+    def take(self, want=None):
+        x = self.peek()
+        if want is not None and x != want:
+            raise Unsupported(f'expected {want!r}, got {x!r}')
+        self.k += 1
+        return x
+
+    def expr(self):
+        a = self.assign()
+        while self.peek() == ',':
+            self.take()
+            a = ('comma', a, self.assign())
+        return a
+
+    def assign(self):
+        a = self.cond()
+        if self.peek() in ASSIGN:
+            op = self.take()
+            return ('asg', op, a, self.assign())
+        return a
+
+    def cond(self):
+        c = self.binary(4)
+        if self.peek() == '?':
+            self.take()
+            a = self.assign()
+            self.take(':')
+            b = self.assign()
+            return ('cond', c, a, b)
+        return c
+
+    def binary(self, level):
+        a = self.unary()
+        while True:
+            op = self.peek()
+            p = BINARY.get(op)
+            if p is None or p < level:
+                return a
+            self.take()
+            b = self.binary(p + 1)
+            a = ('bin', op, a, b)
+
+    def is_type_at(self, k):
+        """Whether a parenthesised type name starts at token k (just after '(')."""
+        j, words = k, 0
+        while j < len(self.t) and (self.t[j] in TYPE_WORDS or re.fullmatch(r'[A-Za-z_]\w*', self.t[j] or '')
+                                   or self.t[j] in ('::',)):
+            if self.t[j] not in TYPE_WORDS and self.t[j] != '::':
+                words += 1
+            j += 1
+        while j < len(self.t) and self.t[j] in ('*', '&', 'const'):
+            j += 1
+        if j >= len(self.t) or self.t[j] != ')' or j == k:
+            return None
+        inner = self.t[k:j]
+        named = [x for x in inner if re.fullmatch(r'[A-Za-z_]\w*', x) and x not in TYPE_WORDS]
+        if any(x in TYPE_WORDS for x in inner) or any(x in ('*', '&') for x in inner) or \
+                (len(named) == 1 and (named[0] in self.types or re.match(r'[A-Z]', named[0]))):
+            nxt = self.t[j + 1] if j + 1 < len(self.t) else None
+            if nxt is None or nxt in (')', ';', ',', ']', ':', '?') or (nxt in BINARY and nxt not in ('*', '&', '-', '+')):
+                return None
+            return j
+        return None
+
+    def unary(self):
+        x = self.peek()
+        if x in ('-', '+', '!', '~', '*', '&'):
+            self.take()
+            return ('un', x, self.unary())
+        if x in ('++', '--'):
+            self.take()
+            return ('pre', x, self.unary())
+        if x == 'sizeof':
+            self.take()
+            start = self.k
+            if self.peek() == '(':
+                depth = 0
+                while True:
+                    y = self.take()
+                    depth += y == '('
+                    depth -= y == ')'
+                    if depth == 0:
+                        break
+            else:
+                self.unary()
+            return ('sizeof', ' '.join(self.t[start:self.k]))
+        if x == 'new':
+            self.take()
+            start = self.k
+            if self.peek() == '(':
+                raise Unsupported('placement new')
+            while self.peek() is not None and (re.fullmatch(r'[A-Za-z_]\w*', self.peek()) or self.peek() in ('::', '*')):
+                self.take()
+            typ = ' '.join(self.t[start:self.k])
+            args = ()
+            if self.peek() == '(':
+                self.take()
+                a = []
+                if self.peek() != ')':
+                    a.append(self.assign())
+                    while self.peek() == ',':
+                        self.take()
+                        a.append(self.assign())
+                self.take(')')
+                args = tuple(a)
+            elif self.peek() == '[':
+                self.take()
+                args = (self.expr(),)
+                self.take(']')
+                typ += '[]'
+            return self.postfix(('new', typ, args))
+        if x == 'delete':
+            self.take()
+            arr = False
+            if self.peek() == '[':
+                self.take()
+                self.take(']')
+                arr = True
+            return ('delete', arr, self.unary())
+        if x == '(':
+            j = self.is_type_at(self.k + 1)
+            if j is not None:
+                typ = ' '.join(self.t[self.k + 1:j])
+                self.k = j + 1
+                return ('cast', typ, self.unary())
+        if x in ('static_cast', 'reinterpret_cast', 'const_cast'):
+            self.take()
+            self.take('<')
+            start = self.k
+            while self.peek() != '>':
+                self.take()
+            typ = ' '.join(self.t[start:self.k])
+            self.take('>')
+            self.take('(')
+            a = self.expr()
+            self.take(')')
+            return self.postfix(('cast', typ, a))
+        return self.postfix(self.primary())
+
+    def primary(self):
+        x = self.take()
+        if x is None:
+            raise Unsupported('end of expression')
+        if x == '(':
+            a = self.expr()
+            self.take(')')
+            return a
+        n = literal(x)
+        if n:
+            return n
+        if x[0] in '"\'':
+            return ('str', x)
+        if x == '::' and re.fullmatch(r'[A-Za-z_]\w*', self.peek() or ''):     # ::operator delete(p), ::name
+            x = self.take()
+        if re.fullmatch(r'[A-Za-z_]\w*', x):
+            name = x
+            while self.peek() == '::':
+                self.take()
+                name += '::' + self.take()
+            if name == 'operator' or name.endswith('::operator'):     # operator new(0x6c)
+                name += ' ' + self.operator_symbol()
+            if name in ('__asm', '_asm', 'goto'):
+                raise Unsupported(name)
+            return ('id', name)
+        raise Unsupported(f'token {x!r}')
+
+    def operator_symbol(self):
+        """The rest of an operator function's name after `operator`: new, delete[], =, (), ..."""
+        op = self.take()
+        if op is None:
+            raise Unsupported('operator without a name')
+        if op in ('new', 'delete') and self.peek() == '[':
+            self.take()
+            self.take(']')
+            op += '[]'
+        elif op in ('(', '['):
+            op += self.take(')' if op == '(' else ']')
+        return op
+
+    def postfix(self, a):
+        while True:
+            x = self.peek()
+            if x == '(':
+                self.take()
+                args = []
+                if self.peek() != ')':
+                    args.append(self.assign())
+                    while self.peek() == ',':
+                        self.take()
+                        args.append(self.assign())
+                self.take(')')
+                a = ('call', a, tuple(args))
+            elif x == '[':
+                self.take()
+                i = self.expr()
+                self.take(']')
+                a = ('idx', a, i)
+            elif x in ('.', '->'):
+                self.take()
+                f = self.take()
+                if f == 'operator':                                 # a->operator=(b)
+                    f += ' ' + self.operator_symbol()
+                a = ('mem', a, f, x == '->')
+            elif x in ('++', '--'):
+                self.take()
+                a = ('post', x, a)
+            else:
+                return a
+
+
+def parse_expr(toks, types=()):
+    p = Parser(toks, types)
+    e = p.expr()
+    if p.k != len(toks):
+        raise Unsupported(f'trailing {toks[p.k:p.k + 3]}')
+    return e
+
+
+# ---------------------------------------------------------------- statements
+
+def _match(toks, k, open_, close):
+    depth = 0
+    for j in range(k, len(toks)):
+        depth += toks[j] == open_
+        depth -= toks[j] == close
+        if depth == 0:
+            return j
+    raise Unsupported('unbalanced')
+
+
+def _until(toks, k, stop=';'):
+    """Index of the first `stop` at depth 0 from k."""
+    depth = 0
+    for j in range(k, len(toks)):
+        if toks[j] in '([{':
+            depth += 1
+        elif toks[j] in ')]}':
+            depth -= 1
+        elif toks[j] == stop and depth == 0:
+            return j
+    raise Unsupported(f'no {stop!r}')
+
+
+DECL_HEAD = re.compile(r'^(?:(?:const|unsigned|signed|struct|class|static|register|volatile)\s+)*[A-Za-z_]\w*'
+                       r'(?:\s*::\s*[A-Za-z_]\w*)*(?:\s+(?:long|int|short|char|const))*$')
+
+
+def _declaration(toks, k, known_types):
+    """(end of the type tokens, ) when a declaration starts at k, else None."""
+    j = k
+    words = []
+    while j < len(toks) and (toks[j] in TYPE_WORDS or toks[j] in ('static', 'register') or toks[j] == '::'
+                             or re.fullmatch(r'[A-Za-z_]\w*', toks[j])):
+        if toks[j] in STMT_WORDS:
+            return None
+        words.append(toks[j])
+        j += 1
+    named = [w for w in words if w not in TYPE_WORDS and w not in ('static', 'register', '::')]
+    # type words then (pointer stars) then a name: `T name`, `T *name`, `unsigned name`
+    stars = j
+    while stars < len(toks) and toks[stars] in ('*', '&', 'const'):
+        stars += 1
+    if stars > j:          # T *name
+        if stars < len(toks) and re.fullmatch(r'[A-Za-z_]\w*', toks[stars]) and words:
+            return j
+        return None
+    # no stars: the last word is the name, the words before it the type
+    if len(words) < 2:
+        return None
+    if j == len(toks) or toks[j] in ('=', ';', '[', ',', '('):
+        typ = words[:-1]
+        if all(w in TYPE_WORDS or w in ('static', 'register') for w in typ) or (
+                len([w for w in typ if w not in TYPE_WORDS]) == 1 and
+                (typ[-1] in known_types or re.match(r'[A-Z_]', [w for w in typ if w not in TYPE_WORDS][0]) or
+                 any(w in TYPE_WORDS for w in typ))):
+            if j < len(toks) and toks[j] == '(' and not any(w in TYPE_WORDS for w in typ):
+                return k + len(words) - 1     # T name(args): a constructor call of a local
+            return k + len(words) - 1
+    return None
+
+
+def parse_block(toks, types):
+    """[statement] from tokens. Statements: ('expr', e) ('decl', [(name, init or None, is_array)])
+    ('if', c, then, else) ('while', c, body) ('do', body, c) ('for', init, c, step, body) ('switch', x, items)
+    ('case', value) ('default',) ('return', e) ('break',) ('continue',) ('block', stmts)."""
+    out, k = [], 0
+    while k < len(toks):
+        s, k = parse_stmt(toks, k, types)
+        if s is not None:
+            out.append(s)
+    return out
+
+
+def parse_stmt(toks, k, types):
+    x = toks[k]
+    if x == ';':
+        return None, k + 1
+    if x == '{':
+        e = _match(toks, k, '{', '}')
+        return ('block', parse_block(toks[k + 1:e], types)), e + 1
+    if x in ('goto', '__asm', '_asm', 'try', 'throw', 'asm'):
+        raise Unsupported(x)
+    if x == 'if':
+        e = _match(toks, k + 1, '(', ')')
+        c = parse_expr(toks[k + 2:e], types)
+        then, k2 = parse_stmt(toks, e + 1, types)
+        other = None
+        if k2 < len(toks) and toks[k2] == 'else':
+            other, k2 = parse_stmt(toks, k2 + 1, types)
+        return ('if', c, then, other), k2
+    if x == 'while':
+        e = _match(toks, k + 1, '(', ')')
+        c = parse_expr(toks[k + 2:e], types)
+        body, k2 = parse_stmt(toks, e + 1, types)
+        return ('while', c, body), k2
+    if x == 'do':
+        body, k2 = parse_stmt(toks, k + 1, types)
+        if toks[k2] != 'while':
+            raise Unsupported('do without while')
+        e = _match(toks, k2 + 1, '(', ')')
+        c = parse_expr(toks[k2 + 2:e], types)
+        return ('do', body, c), e + 2
+    if x == 'for':
+        e = _match(toks, k + 1, '(', ')')
+        inner = toks[k + 2:e]
+        a = _until(inner, 0)
+        b = _until(inner, a + 1)
+        init = parse_stmt(inner[:a + 1], 0, types)[0] if a else None
+        c = parse_expr(inner[a + 1:b], types) if b > a + 1 else ('num', 1)
+        step = parse_expr(inner[b + 1:], types) if b + 1 < len(inner) else None
+        body, k2 = parse_stmt(toks, e + 1, types)
+        return ('for', init, c, step, body), k2
+    if x == 'switch':
+        e = _match(toks, k + 1, '(', ')')
+        v = parse_expr(toks[k + 2:e], types)
+        if toks[e + 1] != '{':
+            raise Unsupported('switch without block')
+        f = _match(toks, e + 1, '{', '}')
+        return ('switch', v, parse_block(toks[e + 2:f], types)), f + 1
+    if x == 'case':
+        e = _until(toks, k + 1, ':') if '?' not in toks[k:k + 8] else None
+        if e is None:
+            raise Unsupported('case with ?:')
+        return ('case', parse_expr(toks[k + 1:e], types)), e + 1
+    if x == 'default' and k + 1 < len(toks) and toks[k + 1] == ':':
+        return ('default',), k + 2
+    if x == 'return':
+        e = _until(toks, k)
+        return ('return', parse_expr(toks[k + 1:e], types) if e > k + 1 else None), e + 1
+    if x == 'break':
+        return ('break',), k + 2
+    if x == 'continue':
+        return ('continue',), k + 2
+    if re.fullmatch(r'[A-Za-z_]\w*', x) and k + 1 < len(toks) and toks[k + 1] == ':' and \
+            (k + 2 >= len(toks) or toks[k + 2] != ':'):
+        raise Unsupported('label')
+    e = _until(toks, k)
+    st = toks[k:e]
+    d = _declaration(st, 0, types)
+    if d is not None:
+        return ('decl', _declarators(st, d, types)), e + 1
+    return ('expr', parse_expr(st, types)), e + 1
+
+
+def _declarators(st, k, types):
+    """[(name, init, array)] of the declarators after the type tokens st[:k]."""
+    out, parts, depth, cur = [], [], 0, []
+    for t in st[k:]:
+        if t in '([{':
+            depth += 1
+        elif t in ')]}':
+            depth -= 1
+        if t == ',' and depth == 0:
+            parts.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    parts.append(cur)
+    for p in parts:
+        while p and p[0] in ('*', '&', 'const'):
+            p = p[1:]
+        if not p:
+            raise Unsupported('declarator')
+        name = p[0]
+        rest = p[1:]
+        array = False
+        while rest and rest[0] == '[':
+            e = _match(rest, 0, '[', ']')
+            rest = rest[e + 1:]
+            array = True
+        init = None
+        if rest and rest[0] == '=':
+            if rest[1] == '{':
+                init = ('aggregate', ' '.join(rest[1:]))
+            else:
+                init = parse_expr(rest[1:], types)
+        elif rest and rest[0] == '(':
+            e = _match(rest, 0, '(', ')')
+            init = ('ctor', tuple(parse_expr(a, types) for a in _split_args(rest[1:e])))
+        elif rest:
+            raise Unsupported('declarator tail')
+        out.append((name, init, array))
+    return out
+
+
+def _split_args(toks):
+    if not toks:
+        return []
+    out, cur, depth = [], [], 0
+    for t in toks:
+        if t in '([{':
+            depth += 1
+        elif t in ')]}':
+            depth -= 1
+        if t == ',' and depth == 0:
+            out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    out.append(cur)
+    return out
+
+
+# ---------------------------------------------------------------- library fills and sign tests
+
+class Facts:
+    """What the equivalence check may know beyond the body, for the forms whose meaning depends on
+    types: arrays (name -> (element type, dims), dims[k] None when not a literal; from array_table)
+    and etype(text) -> the declared type of an expression, or None. Compared by identity."""
+
+    def __init__(self, arrays=None, etype=None):
+        self.arrays = dict(arrays or {})
+        self._etype = etype
+        self._types = {}
+
+    def etype(self, tree):
+        if self._etype is None:
+            return None
+        t = text_of(tree)
+        if t is None:
+            return None
+        if t not in self._types:
+            try:
+                self._types[t] = self._etype(t)
+            except Exception:  # noqa: BLE001
+                self._types[t] = None
+        r = self._types[t]
+        return ' '.join(r.split()) if isinstance(r, str) else None
+
+    def entry(self, tree):
+        """(element type, dims) of an array expression, or None."""
+        if tree[0] == 'id':
+            return self.arrays.get(tree[1])
+        if tree[0] == 'mem':
+            return self.arrays.get(tree[2])
+        if tree[0] == 'idx':
+            e = self.entry(tree[1])
+            if e and len(e[1]) > 1:
+                return e[0], e[1][1:]
+        return None
+
+    def dims(self, tree):
+        e = self.entry(tree)
+        return e[1] if e else None
+
+    def element(self, tree):
+        """The type of tree[0]: an array's element type, or the pointed-to type."""
+        e = self.entry(tree)
+        if e:
+            return e[0] if len(e[1]) == 1 else None
+        t = self.etype(tree)
+        return t[:-1].rstrip() if t and t.endswith('*') else None
+
+    def signed32(self, tree):
+        return self.etype(tree) in SIGNED32
+
+
+SIGNED32 = ('int', 'long', 'signed int', 'signed long', 'signed', 'INT', 'LONG', 'BOOL', 's32', 'int32_t')
+SCALAR_WORDS = {'int', 'long', 'short', 'char', 'unsigned', 'signed', 'float', 'double', 'bool', '__int64'}
+ARRAY_DECL = re.compile(r'(?<![\w>.])(?P<type>(?:(?:const|unsigned|signed|struct|class)\s+)*[A-Za-z_]\w*(?:\s+(?:long|int|short|char))*'
+                        r'(?:\s*\*+)?)\s*(?P<ptr>\**)\s*\b(?P<name>[A-Za-z_]\w*)\s*(?P<dims>(?:\[[^\[\]\n]*\]\s*)*)(?=;|=)')
+NOT_TYPE = {'return', 'else', 'goto', 'case', 'delete', 'new', 'throw', 'sizeof', 'typedef', 'using', 'operator'}
+
+
+def array_table(text):
+    """name -> (element type, dims) of the arrays the text declares (members, locals, globals), each
+    dim an int or None when it is not a literal; a name declared twice in different ways is left out."""
+    seen = {}
+    text = strip_comments(text)
+    for m in ARRAY_DECL.finditer(text):
+        typ = ' '.join(m.group('type').split())
+        if typ.split()[0] in NOT_TYPE or m.group('name') in NOT_TYPE or typ in NOT_TYPE:
+            continue
+        dims = tuple(_dim(d) for d in re.findall(r'\[([^\[\]]*)\]', m.group('dims')))
+        stars = m.group('ptr')
+        elem = typ + (' ' + stars if stars else '')
+        seen.setdefault(m.group('name'), set()).add((' '.join(elem.replace('*', ' * ').split()).replace(' *', '*')
+                                                     .replace('*', ' *').strip(), dims))
+    out = {}
+    for name, forms in seen.items():
+        if len(forms) == 1:
+            elem, dims = next(iter(forms))
+            if dims:
+                out[name] = (elem, dims)
+    return out
+
+
+def _dim(text):
+    t = text.strip()
+    if re.fullmatch(r'0[xX][0-9a-fA-F]+|\d+', t):
+        return int(t, 0) if not (len(t) > 1 and t[0] == '0' and t.isdigit()) else int(t, 8)
+    return None
+
+
+def text_of(e):
+    """Source text of a simple expression tree (names, members, elements, numbers, & and *), or None."""
+    k = e[0]
+    if k == 'id':
+        return e[1]
+    if k == 'num':
+        return str(e[1])
+    if k == 'mem':
+        b = text_of(e[1])
+        return None if b is None else f'{b}{"->" if e[3] else "."}{e[2]}'
+    if k == 'idx':
+        b, i = text_of(e[1]), text_of(e[2])
+        return None if b is None or i is None else f'{b}[{i}]'
+    if k == 'un' and e[1] in ('&', '*', '-', '~'):
+        a = text_of(e[2])
+        return None if a is None else f'{e[1]}({a})'
+    if k == 'bin' and e[1] in BINARY:
+        a, b = text_of(e[2]), text_of(e[3])
+        if a is None or b is None:
+            return None
+        a, b = (f'({x})' if y[0] == 'bin' else x for x, y in ((a, e[2]), (b, e[3])))
+        return f'{a} {e[1]} {b}'
+    return None
+
+
+def _simple(e):
+    """A place without calls, assignments or steps."""
+    k = e[0]
+    if k in ('id', 'num'):
+        return True
+    if k == 'mem':
+        return _simple(e[1])
+    if k == 'idx':
+        return _simple(e[1]) and _simple(e[2])
+    if k == 'un' and e[1] in ('&', '*', '-', '~'):
+        return _simple(e[2])
+    if k == 'bin' and e[1] in BINARY and e[1] not in ('&&', '||'):
+        return _simple(e[2]) and _simple(e[3])
+    return False
+
+
+def _ids(e, acc):
+    """Every name a statement or expression tree mentions, into acc."""
+    if isinstance(e, tuple):
+        if len(e) == 2 and e[0] == 'id' and isinstance(e[1], str):
+            acc.add(e[1])
+            return acc
+        for x in e:
+            if isinstance(x, (tuple, list)):
+                _ids(x, acc)
+    elif isinstance(e, list):
+        for x in e:
+            _ids(x, acc)
+    return acc
+
+
+def _mentions(e, name):
+    if not isinstance(e, tuple):
+        return False
+    if e[:1] == ('id',) and e[1] == name:
+        return True
+    return any(_mentions(x, name) for x in e if isinstance(x, tuple))
+
+
+ZERO = (('num', 0), ('flt', 0.0, 'f'), ('flt', 0.0, 'd'))
+
+
+def _sizeof_tree(e):
+    if e[0] != 'sizeof':
+        return None
+    toks = tokenize(e[1])
+    while len(toks) > 2 and toks[0] == '(' and _match(toks, 0, '(', ')') == len(toks) - 1:
+        toks = toks[1:-1]
+    try:
+        return parse_expr(toks)
+    except (Unsupported, IndexError, RecursionError):
+        return None
+
+
+def _same_size(t, obj):
+    """Whether sizeof(t) is sizeof(obj) by their text: the same place, or elements of the same array."""
+    if t == obj:
+        return True
+    return t[0] == 'idx' and obj[0] == 'idx' and t[1] == obj[1]
+
+
+SIZES = {'char': 1, 'unsigned char': 1, 'signed char': 1, 'bool': 1, 'BYTE': 1, 'short': 2, 'unsigned short': 2,
+         'WORD': 2, 'int': 4, 'unsigned int': 4, 'unsigned': 4, 'long': 4, 'unsigned long': 4, 'float': 4, 'DWORD': 4,
+         'double': 8, '__int64': 8, 'unsigned __int64': 8}
+
+
+def _bytes(obj, facts):
+    """Bytes of an array of scalars whose dims the text gives, or None."""
+    e = facts.entry(obj) if facts else None
+    if not e or None in e[1]:
+        return None
+    unit = 4 if e[0].endswith('*') else SIZES.get(e[0])
+    if unit is None:
+        return None
+    for d in e[1]:
+        unit *= d
+    return unit
+
+
+def _count(size, obj, facts=None):
+    """'whole' when size is sizeof(obj) (or its bytes, for an array of scalars of known dims), N when it
+    is N * sizeof(obj[i]) (or sizeof(obj[i])), else None."""
+    if size[0] == 'num':
+        return 'whole' if size[1] and size[1] == _bytes(obj, facts) else None
+    t = _sizeof_tree(size)
+    if t is not None:
+        if _same_size(t, obj):
+            return 'whole'
+        if t[0] == 'idx' and t[1] == obj:
+            return 1
+        return None
+    if size[0] == 'bin' and size[1] == '*':
+        for n, s in ((size[2], size[3]), (size[3], size[2])):
+            t = _sizeof_tree(s) if s[0] == 'sizeof' else None
+            if n[0] == 'num' and t is not None and t[0] == 'idx' and t[1] == obj:
+                return n[1]
+    return None
+
+
+def _zero_n(p, n):
+    if n == 1:
+        return [('expr', ('asg', '=', ('idx', p, ('num', 0)), ('num', 0)))]
+    return [('expr', ('asg', '=', p, ('id', f'__zero{n}')))]
+
+
+def _copy_n(d, s, n):
+    if n == 1:
+        return [('expr', ('asg', '=', ('idx', d, ('num', 0)), ('idx', s, ('num', 0))))]
+    return [('expr', ('asg', '=', d, ('idx', s, ('id', f'__all{n}'))))]
+
+
+def _whole_zero(obj, facts):
+    dims = facts.dims(obj) if facts else None
+    if dims is None:
+        return [('expr', ('asg', '=', obj, ('num', 0)))]
+    if dims[0] is None:
+        return None
+    return _zero_n(obj, dims[0])
+
+
+def _fill(e, facts):
+    """Canonical statements for memset(p, 0, size) / memcpy(d, s, size) whose extent the text tells, else None."""
+    if e[0] != 'call' or e[1][0] != 'id' or e[1][1] not in ('memset', 'memcpy') or len(e[2]) != 3:
+        return None
+    a, b, size = e[2]
+    if e[1][1] == 'memset':
+        if b not in ZERO[:1] or not _simple(a):
+            return None
+        addressed = a[0] == 'un' and a[1] == '&'
+        obj = a[2] if addressed else a
+        n = _count(size, obj, facts)
+        if n == 'whole':
+            if not addressed and (facts is None or facts.dims(obj) is None):
+                return None             # a pointer: sizeof is the pointer's
+            return _whole_zero(obj, facts)
+        if isinstance(n, int) and n > 0:
+            return _zero_n(obj, n)
+        return None
+    if not (_simple(a) and _simple(b)) or facts is None:
+        return None
+    ad, bd = a[0] == 'un' and a[1] == '&', b[0] == 'un' and b[1] == '&'
+    if ad != bd:
+        return None
+    d, s = (a[2], b[2]) if ad else (a, b)
+    n = _count(size, d, facts)
+    if n is None:
+        n = _count(size, s, facts)
+    if n == 'whole':
+        dd, sd = facts.dims(d), facts.dims(s)
+        if dd is None and sd is None:
+            if not ad:
+                return None
+            td, ts = facts.etype(d), facts.etype(s)
+            if td is None or td != ts:
+                return None
+            return [('expr', ('asg', '=', d, s))]
+        if dd is None or dd[0] is None or (sd is not None and sd != dd) or facts.element(d) != facts.element(s) \
+                or facts.element(d) is None and len(dd) == 1:
+            return None
+        if len(dd) > 1 and (sd is None or facts.entry(d)[0] != facts.entry(s)[0]):
+            return None
+        return _copy_n(d, s, dd[0])
+    if isinstance(n, int) and n > 0:
+        if facts.element(d) is None or facts.element(d) != facts.element(s):
+            return None
+        return _copy_n(d, s, n)
+    return None
+
+
+def _counted(st):
+    """(counter, N, body statement, counter declared by the loop) of `for (i = 0; i < N; i++) one statement`."""
+    if st[0] != 'for':
+        return None
+    init, c, step, body = st[1:]
+    if init is None or step is None:
+        return None
+    if init[0] == 'decl' and len(init[1]) == 1 and init[1][0][1] == ('num', 0) and not init[1][0][2]:
+        var, own = init[1][0][0], True
+    elif init[0] == 'expr' and init[1][0] == 'asg' and init[1][1] == '=' and init[1][2][0] == 'id' and init[1][3] == ('num', 0):
+        var, own = init[1][2][1], False
+    else:
+        return None
+    if c[0] != 'bin' or c[1] not in ('<', '!=') or c[2] != ('id', var) or c[3][0] != 'num' or c[3][1] < 1:
+        return None
+    if step not in (('post', '++', ('id', var)), ('pre', '++', ('id', var))):
+        return None
+    while body[0] == 'block' and len(body[1]) == 1:
+        body = body[1][0]
+    if body[0] == 'block':
+        return None
+    return var, c[3][1], body, own
+
+
+def _element_store(st, var):
+    """(array, value) of `array[var] = value;` where neither reads var, else None."""
+    if st[0] != 'expr' or st[1][0] != 'asg' or st[1][1] != '=' or st[1][2][0] != 'idx' or st[1][2][2] != ('id', var):
+        return None
+    p, v = st[1][2][1], st[1][3]
+    if not _simple(p) or _mentions(p, var):
+        return None
+    return p, v
+
+
+def _loop_fill(st, facts):
+    c = _counted(st)
+    if c is None:
+        return None
+    var, n, body, own = c
+    es = _element_store(body, var)
+    if es is None:
+        return None
+    p, v = es
+    if v in ZERO:
+        out = _zero_n(p, n)
+    elif v[0] == 'id' and v[1].startswith('__zero'):
+        dims = facts.dims(('idx', p, ('num', 0))) if facts else None
+        if not dims or dims[0] != int(v[1][6:]):
+            return None                 # each element zeroed only in part
+        out = _zero_n(p, n)
+    elif v[0] == 'idx' and v[2] == ('id', var) and _simple(v[1]) and not _mentions(v[1], var):
+        out = _copy_n(p, v[1], n)
+    else:
+        return None
+    if not own:
+        out = out + [('expr', ('asg', '=', ('id', var), ('num', n)))]
+    return out
+
+
+def _runs(stmts):
+    """Statements a[0] = 0; ... a[N-1] = 0; (any order, N >= 2) as one fill, and the same for element copies."""
+    out, k = [], 0
+    while k < len(stmts):
+        best = None
+        first = _indexed(stmts[k])
+        if first is not None:
+            seen, j = {}, k
+            while j < len(stmts):
+                x = _indexed(stmts[j])
+                if x is None or x[0] != first[0] or x[2] != first[2] or x[1] in seen:
+                    break
+                seen[x[1]] = j
+                j += 1
+                if len(seen) >= 2 and set(seen) == set(range(len(seen))):
+                    best = (j, len(seen))
+        if best:
+            j, n = best
+            p, kind = first[0], first[2]
+            out += _zero_n(p, n) if kind == 'zero' else _copy_n(p, kind[1], n)
+            k = j
+        else:
+            out.append(stmts[k])
+            k += 1
+    return out
+
+
+def _indexed(st):
+    if st[0] != 'expr' or st[1][0] != 'asg' or st[1][1] != '=' or st[1][2][0] != 'idx' or st[1][2][2][0] != 'num':
+        return None
+    p, i, v = st[1][2][1], st[1][2][2][1], st[1][3]
+    if not _simple(p):
+        return None
+    if v in ZERO:
+        return p, i, 'zero'
+    if v[0] == 'idx' and v[2] == ('num', i) and _simple(v[1]):
+        return p, i, ('copy', v[1])
+    return None
+
+
+MASK31 = ('num', 0x80000000)
+
+
+def _sign_tests(c, facts):
+    """A condition with `x & 0x80000000` on a signed 32-bit x read as `x < 0` (they test the same bit)."""
+    if not isinstance(c, tuple) or not c:
+        return c
+    k = c[0]
+    if k == 'bin' and c[1] == '&':
+        for x, m in ((c[2], c[3]), (c[3], c[2])):
+            if m == MASK31 and _simple(x) and facts is not None and facts.signed32(x):
+                return ('bin', '<', x, ('num', 0))
+        return c
+    if k == 'un' and c[1] == '!':
+        inner = _sign_tests(c[2], facts)
+        if inner != c[2] and inner[0] == 'bin' and inner[1] == '<':
+            return ('bin', '>=', inner[2], inner[3])         # !(x & 0x80000000) is x >= 0
+        return ('un', '!', inner)
+    if k == 'bin' and c[1] in ('&&', '||'):
+        return ('bin', c[1], _sign_tests(c[2], facts), _sign_tests(c[3], facts))
+    if k == 'bin' and c[1] in ('==', '!=') and c[3] in ZERO[:1]:
+        return ('bin', c[1], _sign_tests(c[2], facts), c[3])
+    return c
+
+
+def _conds_in(e, facts):
+    """e with the conditions of its ?: and the operands of its && || ! read by _sign_tests."""
+    if not isinstance(e, tuple) or not e:
+        return e
+    if e[0] == 'cond':
+        return ('cond', _sign_tests(_conds_in(e[1], facts), facts), _conds_in(e[2], facts), _conds_in(e[3], facts))
+    if e[0] == 'bin' and e[1] in ('&&', '||') or e[0] == 'un' and e[1] == '!':
+        e = _sign_tests(e, facts)
+    return tuple(_conds_in(x, facts) if isinstance(x, tuple) else x for x in e)
+
+
+def normalise(stmts, facts=None):
+    """The statements with memset/memcpy of a known extent, counted fill and copy loops and runs of
+    element stores in one form, and sign-bit tests of signed values read as `< 0`."""
+    out = []
+    for st in stmts:
+        out += _normal_stmt(st, facts)
+    return _runs(out)
+
+
+def _normal_stmt(st, facts):
+    if st is None:
+        return [('block', [])]      # an empty statement (`for (...);`)
+    k = st[0]
+    if k == 'block':
+        return [('block', normalise(st[1], facts))]
+    if k == 'if':
+        then = _one(_normal_stmt(st[2], facts))
+        other = _one(_normal_stmt(st[3], facts)) if st[3] is not None else None
+        return [('if', _sign_tests(_conds_in(st[1], facts), facts), then, other)]
+    if k == 'while':
+        return [('while', _sign_tests(_conds_in(st[1], facts), facts), _one(_normal_stmt(st[2], facts)))]
+    if k == 'do':
+        return [('do', _one(_normal_stmt(st[1], facts)), _sign_tests(_conds_in(st[2], facts), facts))]
+    if k == 'for':
+        body = _one(_normal_stmt(st[4], facts))
+        c = _sign_tests(_conds_in(st[2], facts), facts) if st[2] is not None else None
+        st = ('for', st[1], c, st[3], body)
+        f = _loop_fill(st, facts)
+        return f if f is not None else [st]
+    if k == 'switch':
+        return [('switch', st[1], normalise(st[2], facts))]
+    if k == 'expr':
+        f = _fill(st[1], facts)
+        if f is not None:
+            return f
+        return [('expr', _conds_in(st[1], facts))]
+    if k == 'return' and st[1] is not None:
+        return [('return', _conds_in(st[1], facts))]
+    return [st]
+
+
+def _one(stmts):
+    return stmts[0] if len(stmts) == 1 else ('block', stmts)
+
+
+# ---------------------------------------------------------------- symbolic execution
+
+def canon(v):
+    """A canonical form of a value tree (hashable)."""
+    if not isinstance(v, tuple) or not v:
+        return v
+    k = v[0]
+    if k == 'bin' and len(v) == 4 and isinstance(v[1], str):
+        op, a, b = v[1], canon(v[2]), canon(v[3])
+        if op in ('>', '>='):
+            op, a, b = {'>': '<', '>=': '<='}[op], b, a
+        if op in COMMUTATIVE and repr(a) > repr(b):
+            a, b = b, a
+        return ('bin', op, a, b)
+    if k == 'cast' and len(v) == 3 and _int32(v[1]):
+        a = canon(v[2])
+        # a 32-bit integer cast of a value that is already a 32-bit integer (bit operations, an integer
+        # literal, another such cast) keeps its bits
+        if a[0] == 'num' or a[0] == 'bin' and a[1] in INT_OPS or a[0] == 'cast' and _int32(a[1]):
+            return a
+        return ('cast', v[1], a)
+    return tuple(canon(x) if isinstance(x, tuple) else x for x in v)
+
+
+INT_OPS = ('|', '&', '^', '<<', '>>', '%')
+
+
+def _int32(t):
+    t = t if isinstance(t, str) else ' '.join(t) if isinstance(t, (tuple, list)) else ''
+    return re.sub(r'\s+', ' ', t.strip()) in ('int', 'unsigned int', 'unsigned', 'signed int', 'long', 'unsigned long',
+                                              'DWORD', 'UINT', 'u32', 's32', 'int32_t', 'uint32_t')
+
+
+def truth(c):
+    """(atom, polarity) of a condition: x != 0 -> (x, True), !x -> (x, False), a >= b -> (b <= a ...)."""
+    pol = True
+    while True:
+        if c[0] == 'un' and c[1] == '!':
+            c, pol = c[2], not pol
+        elif c[0] == 'bin' and c[1] in ('!=', '==') and c[3] in (('num', 0), ('flt', 0.0, 'f'), ('flt', 0.0, 'd'), ('id', 'NULL')):
+            pol = pol if c[1] == '!=' else not pol
+            c = c[2]
+        elif c[0] == 'bin' and c[1] in ('!=', '==') and c[2] in (('num', 0), ('id', 'NULL')):
+            pol = pol if c[1] == '!=' else not pol
+            c = c[3]
+        elif c[0] == 'bin' and c[1] == '>=':
+            c, pol = ('bin', '<', c[2], c[3]), not pol
+        elif c[0] == 'bin' and c[1] == '<=':
+            c, pol = ('bin', '<', c[3], c[2]), not pol
+        elif c[0] == 'cast' and c[1] in ('bool',):
+            c = c[2]
+        else:
+            return canon(c), pol
+
+
+def alias_class(place):
+    """Stores to one class may change reads of the same class only: a member by its name, a global
+    (or a member of this) by its name, anything through an index or a pointer as one class."""
+    if place[0] == 'mem':
+        return ('field', place[2])
+    if place[0] == 'id':
+        return ('name', place[1])
+    return ('any',)
+
+
+# Whether a call may change memory the function reads afterwards. False: a read of memory may move across
+# a call (a declaration moved below a call, an argument hoisted above one); stores and calls still keep
+# their order, and a read still moves only within the stores of its own alias class. True: also refuse
+# reads moved across calls (sound when a callee writes what its caller reads, and refuses many rewrites
+# that come with matches: declarations moved, temporaries inlined).
+CALLS_WRITE = False
+
+
+def tag(place, s):
+    c = alias_class(place)
+    return (s.version.get('calls', 0) if CALLS_WRITE else 0, s.version.get(c, 0), s.version.get(('any',), 0) if c != ('any',) else 0)
+
+
+def bump(s):
+    s.version['calls'] = s.version.get('calls', 0) + 1
+
+
+class State:
+    __slots__ = ('env', 'version', 'stores', 'effects', 'conds', 'ret', 'done', 'flow')
+
+    def __init__(self):
+        self.env = {}             # local name -> value
+        self.version = {}         # 'calls' and each alias class of memory -> stores (and calls) so far
+        self.stores = {}          # memory lvalue (canon) -> value, pending (flushed at calls and at the end)
+        self.effects = []         # [('call', f, args) | ('store', lvalue, value) | ('loop', ...)]
+        self.conds = []           # [(atom, polarity)]
+        self.ret = None
+        self.done = False         # returned
+        self.flow = None          # 'break' / 'continue' pending
+
+    def copy(self):
+        s = State()
+        s.env, s.version, s.stores = dict(self.env), dict(self.version), dict(self.stores)
+        s.effects, s.conds, s.ret, s.done, s.flow = list(self.effects), list(self.conds), self.ret, self.done, self.flow
+        return s
+
+    def flush(self):
+        for lv in sorted(self.stores, key=repr):
+            self.effects.append(('store', lv, self.stores[lv]))
+        self.stores = {}
+
+    def signature(self):
+        self.flush()
+        conds = tuple(sorted(set(self.conds), key=repr))
+        return (conds, tuple(self.effects), self.ret)
+
+
+class Runner:
+    def __init__(self, locals_):
+        self.locals = set(locals_)
+        self.paths = 0
+        self.loop_id = 0
+        self.arrays = set()
+
+    # -- values
+    def lvalue(self, e, s):
+        """('local', name) or ('mem', canonical place) of an assignable expression (its sub-expressions evaluated)."""
+        if e[0] == 'id' and e[1] in self.locals:
+            return ('local', e[1])
+        if e[0] == 'id':
+            return ('mem', ('id', e[1]))
+        if e[0] == 'mem':
+            base = e[1]
+            if not e[3] and base[0] == 'id' and base[1] in self.locals:
+                return ('local', base[1] + '.' + e[2])       # a member of a local struct
+            if not e[3]:
+                inner = self.lvalue(base, s)
+                if inner[0] == 'local':
+                    return ('local', inner[1] + '.' + e[2])
+                return ('mem', ('mem', inner[1], e[2], False))
+            return ('mem', ('mem', self.value(base, s), e[2], True))
+        if e[0] == 'idx':
+            base = e[1]
+            if base[0] == 'id' and base[1] in self.locals and base[1] in self.arrays:
+                return ('local', base[1] + '[' + repr(self.value(e[2], s)) + ']')
+            if base[0] == 'mem' and not base[3]:
+                inner = self.lvalue(base, s)
+                if inner[0] == 'local':
+                    return ('local', inner[1] + '[' + repr(self.value(e[2], s)) + ']')
+            return ('mem', ('idx', self.value(base, s), self.value(e[2], s)))
+        if e[0] == 'un' and e[1] == '*':
+            return ('mem', ('deref', self.value(e[2], s)))
+        if e[0] == 'cast':
+            return self.lvalue(e[2], s)
+        raise Unsupported(f'lvalue {e[0]}')
+
+    def read(self, lv, s):
+        if lv[0] == 'local':
+            if lv[1] in s.env:
+                return s.env[lv[1]]
+            root = re.match(r'[A-Za-z_]\w*', lv[1]).group(0)
+            if root in s.env and s.env[root] == ('uninit',):
+                return ('uninit', lv[1])
+            return ('local?', lv[1])
+        place = canon(lv[1])
+        if place in s.stores:
+            return s.stores[place]
+        return ('read', place, tag(place, s))
+
+    def write(self, lv, v, s):
+        if lv[0] == 'local':
+            s.env[lv[1]] = v
+            # writing a whole struct local forgets its members
+            for k in [k for k in s.env if k.startswith(lv[1] + '.') or k.startswith(lv[1] + '[')]:
+                if k != lv[1]:
+                    del s.env[k]
+        else:
+            place = canon(lv[1])
+            s.stores[place] = v
+            c = alias_class(place)
+            s.version[c] = s.version.get(c, 0) + 1
+
+    def value(self, e, s):
+        """The value of e on path s; forks are handled by values() (this one refuses ?: && || with effects)."""
+        vs = self.values(e, s)
+        if len(vs) != 1:
+            raise Fork(vs)
+        return vs[0][1]
+
+    def values(self, e, s):
+        """[(state, value)]: evaluation of e from s, forked at ?:, && and || whose operands have effects."""
+        k = e[0]
+        if k in ('num', 'flt', 'str', 'sizeof'):
+            return [(s, e)]
+        if k == 'id':
+            if e[1] in self.locals:
+                return [(s, self.read(('local', e[1]), s))]
+            return [(s, self.read(('mem', ('id', e[1])), s))]      # a member or global: a pending store first
+        if k in ('mem', 'idx') or k == 'un' and e[1] == '*':
+            out = []
+            for s2, _ in self._eval_parts(e, s):
+                if k == 'mem' and e[3] is False and e[1][0] != 'id' and e[1][0] not in ('mem', 'idx') and \
+                        not (e[1][0] == 'un' and e[1][1] == '*'):
+                    out.append((s2, ('field', self.value(e[1], s2), e[2])))    # a member of a returned struct
+                    continue
+                lv = self.lvalue(e, s2)
+                out.append((s2, self.read(lv, s2)))
+            return out
+        if k == 'un' and e[1] == '&':
+            lv = self.lvalue(e[2], s)
+            return [(s, ('addr', lv[1] if lv[0] == 'mem' else ('local', lv[1])))]
+        if k == 'un':
+            return [(s2, ('un', e[1], v)) for s2, v in self.values(e[2], s)]
+        if k == 'cast':
+            return [(s2, canon(('cast', e[1], v))) for s2, v in self.values(e[2], s)]
+        if k == 'bin' and e[1] in ('&&', '||'):
+            out = []
+            for s1, a in self.values(e[2], s):
+                atom = truth(a)
+                short = e[1] == '||'
+                t = s1.copy()
+                t.conds.append((atom[0], atom[1] == short))
+                out.append((t, ('num', 1 if short else 0)))
+                f = s1.copy()
+                f.conds.append((atom[0], atom[1] != short))
+                for s2, b in self.values(e[3], f):
+                    out.append((s2, ('bool', b)))
+            self._count(len(out))
+            return out
+        if k == 'bin':
+            out = []
+            for s1, a in self.values(e[2], s):
+                for s2, b in self.values(e[3], s1):
+                    out.append((s2, canon(('bin', e[1], a, b))))
+            return out
+        if k == 'cond':
+            out = []
+            for s1, c in self.values(e[1], s):
+                atom = truth(c)
+                t = s1.copy()
+                t.conds.append(atom)
+                out += self.values(e[2], t)
+                f = s1.copy()
+                f.conds.append((atom[0], not atom[1]))
+                out += self.values(e[3], f)
+            self._count(len(out))
+            return out
+        if k == 'call' and e[1][0] == 'id' and re.fullmatch(r'(?:element|value)_[0-9a-fA-F]{8}', e[1][1]):
+            # the workbench's own reference helpers (mutators.HELPERS): an element, a member
+            if e[1][1].startswith('element') and len(e[2]) == 2:
+                return self.values(('idx', e[2][0], e[2][1]), s)
+            if len(e[2]) == 1:
+                return self.values(e[2][0], s)
+        if k == 'call':
+            out = []
+            for s1, f in self._callee(e[1], s):
+                # arguments last to first, as cl evaluates and pushes them (C++ leaves the order open), so a
+                # call nested in a later argument runs before an earlier argument's read, as in the code
+                args_states = [(s1, [])]
+                for a in reversed(e[2]):
+                    nxt = []
+                    for s2, done in args_states:
+                        for s3, v in self.values(a, s2):
+                            nxt.append((s3, [v] + done))
+                    args_states = nxt
+                for s2, args in args_states:
+                    s2.flush()
+                    s2.effects.append(('call', f, tuple(args)))
+                    bump(s2)
+                    out.append((s2, ('result', f, tuple(args), s2.version['calls'])))
+            return out
+        if k == 'asg':
+            out = []
+            for s1, rhs in self.values(e[3], s):
+                lv = self.lvalue(e[2], s1)
+                if e[1] != '=':
+                    old = self.read(lv, s1)
+                    rhs = canon(('bin', e[1][:-1], old, rhs))
+                self.write(lv, rhs, s1)
+                out.append((s1, rhs))
+            return out
+        if k in ('pre', 'post'):
+            lv = self.lvalue(e[2], s)
+            old = self.read(lv, s)
+            new = canon(('bin', '+' if e[1] == '++' else '-', old, ('num', 1)))
+            self.write(lv, new, s)
+            return [(s, new if k == 'pre' else old)]
+        if k == 'new':
+            out = []
+            states = [(s, [])]
+            for a in e[2]:
+                states = [(s3, done + [v]) for s2, done in states for s3, v in self.values(a, s2)]
+            for s2, args in states:
+                s2.flush()
+                s2.effects.append(('new', e[1], tuple(args)))
+                bump(s2)
+                out.append((s2, ('newobj', e[1], tuple(args), s2.version['calls'])))
+            return out
+        if k == 'delete':
+            out = []
+            for s2, v in self.values(e[2], s):
+                s2.flush()
+                s2.effects.append(('delete', e[1], v))
+                bump(s2)
+                out.append((s2, ('num', 0)))
+            return out
+        if k == 'comma':
+            out = []
+            for s1, _ in self.values(e[1], s):
+                out += self.values(e[2], s1)
+            return out
+        raise Unsupported(f'expression {k}')
+
+    def _callee(self, f, s):
+        if f[0] == 'id':
+            return [(s, ('fn', f[1]))]
+        if f[0] == 'mem':
+            out = []
+            for s2, obj in self.values(f[1], s) if f[3] else [(s, self._object(f[1], s))]:
+                out.append((s2, ('method', obj, f[2])))
+            return out
+        return [(s2, v) for s2, v in self.values(f, s)]
+
+    def _object(self, e, s):
+        """The object of a `.` call: its address when it is memory, the local's name when it is a local."""
+        try:
+            lv = self.lvalue(e, s)
+        except Unsupported:
+            return self.value(e, s)
+        return ('local', lv[1]) if lv[0] == 'local' else ('addr', canon(lv[1]))
+
+    def _eval_parts(self, e, s):
+        """Forks of the sub-expressions of a memory access (an index or a pointer that forks)."""
+        return [(s, None)]
+
+    def _count(self, n):
+        self.paths += n
+        if self.paths > MAX_PATHS * 8:
+            raise TooMany()
+
+    # -- statements
+    def run(self, stmts, states):
+        # locals this block declares die once no later statement of the block names them: their values
+        # are dropped, so that paths which differ only in a dead flag merge
+        declared = [n for st in stmts if st and st[0] == 'decl' for n, _, _ in st[1]]
+        later = []
+        if declared:
+            acc = set()
+            for st in reversed(stmts):
+                later.append(frozenset(acc))
+                _ids(st, acc)
+            later.reverse()
+        for k, st in enumerate(stmts):
+            live = [s for s in states if not s.done and not s.flow]
+            rest = [s for s in states if s.done or s.flow]
+            if not live:
+                return states
+            nxt = []
+            for s in live:
+                nxt += self.stmt(st, s)
+            if declared:
+                dead = [n for n in declared if n not in later[k]]
+                for s in nxt:
+                    for key in [x for x in s.env if x in dead or re.match(r'([A-Za-z_]\w*)', x).group(1) in dead]:
+                        del s.env[key]
+            states = merge(nxt) + rest
+            if len(states) > MAX_PATHS:
+                raise TooMany()
+        return states
+
+    def cond_split(self, c, s):
+        """[(state, polarity)]: the states where condition c holds (True) or not (False)."""
+        out = []
+        if c[0] == 'bin' and c[1] in ('&&', '||'):
+            short = c[1] == '||'
+            for s1, p in self.cond_split(c[2], s):
+                if p == short:
+                    out.append((s1, short))
+                else:
+                    out += self.cond_split(c[3], s1)
+            return out
+        if c[0] == 'un' and c[1] == '!':
+            return [(s1, not p) for s1, p in self.cond_split(c[2], s)]
+        for s1, v in self.values(c, s):
+            atom, pol = truth(v)
+            if atom[0] == 'num':
+                out.append((s1, (atom[1] != 0) == pol))
+                continue
+            t = s1.copy()
+            t.conds.append((atom, pol))
+            f = s1
+            f.conds.append((atom, not pol))
+            out += [(t, True), (f, False)]
+        self._count(len(out))
+        return out
+
+    def stmt(self, st, s):
+        k = st[0]
+        if k == 'expr':
+            return [s2 for s2, _ in self.values(st[1], s)]
+        if k == 'decl':
+            states = [s]
+            for name, init, array in st[1]:
+                self.locals.add(name)
+                if array:
+                    self.arrays.add(name)
+                nxt = []
+                for s1 in states:
+                    if init is None:
+                        s1.env[name] = ('uninit',)
+                        for key in [x for x in s1.env if x.startswith(name + '.') or x.startswith(name + '[')]:
+                            del s1.env[key]
+                        nxt.append(s1)
+                    elif init[0] == 'aggregate':
+                        s1.env[name] = ('aggregate', init[1])
+                        nxt.append(s1)
+                    elif init[0] == 'ctor':
+                        s1.flush()
+                        args = tuple(self.value(a, s1) for a in init[1])
+                        s1.effects.append(('ctor', name, args))
+                        s1.env[name] = ('constructed', args)
+                        nxt.append(s1)
+                    else:
+                        for s2, v in self.values(init, s1):
+                            s2.env[name] = v
+                            nxt.append(s2)
+                states = nxt
+            return states
+        if k == 'block':
+            return self.run(st[1], [s])
+        if k == 'if':
+            out = []
+            for s1, p in self.cond_split(st[1], s):
+                body = st[2] if p else st[3]
+                out += self.stmt(body, s1) if body is not None else [s1]
+            return out
+        if k == 'return':
+            out = []
+            if st[1] is None:
+                s.done = True
+                return [s]
+            for s1, v in self.values(st[1], s):
+                s1.ret = v
+                s1.done = True
+                out.append(s1)
+            return out
+        if k in ('break', 'continue'):
+            s.flow = k
+            return [s]
+        if k == 'switch':
+            return self.switch(st, s)
+        if k in ('case', 'default'):
+            return [s]
+        if k in ('while', 'do', 'for'):
+            return self.loop(st, s)
+        raise Unsupported(f'statement {k}')
+
+    def switch(self, st, s):
+        items = st[2]
+        out = []
+        labels = [canon(self.value(x[1], s)) if x[0] == 'case' else 'default' for x in items if x[0] in ('case', 'default')]
+        for s1, v in self.values(st[1], s):
+            starts = [n for n, x in enumerate(items) if x[0] in ('case', 'default')]
+            has_default = any(x[0] == 'default' for x in items)
+            cv = canon(v)
+            # a selector known to be a number (a counter of an unrolled loop) enters one case only: without
+            # this every pass forked into every case, 2^passes paths (0x3AED0 ran out of memory, round 58)
+            known = cv[0] == 'num' and all(L == 'default' or L[0] == 'num' for L in labels)
+            hit = known and any(L != 'default' and L[1] == cv[1] for L in labels)
+            for n in starts:
+                lab = items[n]
+                if known:
+                    if lab[0] == 'case' and canon(self.value(lab[1], s1))[1] != cv[1]:
+                        continue
+                    if lab[0] != 'case' and hit:
+                        continue
+                t = s1.copy()
+                if known:
+                    pass
+                elif lab[0] == 'case':
+                    t.conds.append((canon(('bin', '==', v, self.value(lab[1], s1))), True))
+                else:
+                    for L in labels:
+                        if L != 'default':
+                            t.conds.append((canon(('bin', '==', v, L)), False))
+                res = self.run(items[n + 1:], [t])
+                for r in res:
+                    if r.flow == 'break':
+                        r.flow = None
+                    out.append(r)
+            if not has_default and not hit:
+                f = s1.copy()
+                if not known:
+                    for L in labels:
+                        f.conds.append((canon(('bin', '==', v, L)), False))
+                out.append(f)
+        self._count(len(out))
+        # a case reached by falling into it adds its condition only on the direct path: the same text
+        # in two orders gives the same paths either way
+        return out
+
+    def assigned(self, st, acc):
+        """Locals and memory places a statement may write (for the havoc after a loop)."""
+        if isinstance(st, tuple):
+            if st and st[0] == 'asg' or st and st[0] in ('pre', 'post'):
+                tgt = st[2]
+                root = tgt
+                while root[0] in ('mem', 'idx', 'cast') and not (root[0] == 'mem' and root[3]):
+                    root = root[1] if root[0] != 'cast' else root[2]
+                if root[0] == 'id':
+                    acc.add(root[1])
+            if st and st[0] == 'decl':
+                for name, _, _ in st[1]:
+                    acc.add(name)
+            for x in st:
+                if isinstance(x, (tuple, list)):
+                    self.assigned(x, acc)
+        elif isinstance(st, list):
+            for x in st:
+                self.assigned(x, acc)
+        return acc
+
+    def loop(self, st, s):
+        k = st[0]
+        if k == 'for':
+            init, c, step, body = st[1], st[2], st[3], st[4]
+            states = self.stmt(init, s) if init is not None else [s]
+            unrolled = self._unroll(init, c, step, body, states)
+            if unrolled is not None:
+                return unrolled
+        elif k == 'while':
+            c, step, body, states = st[1], None, st[2], [s]
+        else:
+            c, step, body, states = st[2], None, st[1], [s]
+        written = self.assigned(body, set()) | (self.assigned(('expr', step), set()) if step else set())
+        out = []
+        for s0 in states:
+            self.loop_id += 1
+            lid = self.loop_id
+            # the body runs from a state where everything the loop writes is unknown
+            entry = s0.copy()
+            for n in written:
+                if n in self.locals:
+                    entry.env[n] = ('loopvar', n)
+            entry.flush()
+            mark = len(entry.effects)
+            entry_conds = len(entry.conds)
+            sigs = set()
+            first = [entry] if k == 'do' else [x for x, p in self.cond_split(c, entry) if p]
+            for b in first:
+                for r in self.run([body], [b]):
+                    if r.flow == 'continue':
+                        r.flow = None
+                    if step is not None and not r.done and not r.flow:
+                        r = [x for x, _ in self.values(step, r)][0]
+                    if not r.done and not r.flow and k == 'do':
+                        for x, p in self.cond_split(c, r):
+                            x.flush()
+                            sigs.add((tuple(sorted(set(x.conds[entry_conds:]), key=repr)), tuple(x.effects[mark:]),
+                                      'exit' if not p else 'again', x.ret))
+                        continue
+                    r.flush()
+                    sigs.add((tuple(sorted(set(r.conds[entry_conds:]), key=repr)), tuple(r.effects[mark:]),
+                              'break' if r.flow == 'break' else ('return' if r.done else 'again'), r.ret))
+            after = s0.copy()
+            after.flush()
+            after.effects.append(('loop', 'do' if k == 'do' else 'while', canon(c) if c else None,
+                                  frozenset(sigs)))
+            bump(after)
+            for n in written:
+                if n in self.locals:
+                    after.env[n] = ('after', n, lid)
+            # paths that return inside the loop
+            for sig in sigs:
+                if sig[2] == 'return':
+                    r = after.copy()
+                    r.ret = ('loop-return', sig[3])
+                    r.done = True
+                    out.append(r)
+            out.append(after)
+        return out
+
+    def _unroll(self, init, c, step, body, states):
+        """A for loop from 0 to a constant <= 8 whose counter the body does not write: run each pass."""
+        if step is None or c[0] != 'bin' or c[1] not in ('<', '!=') or c[2][0] != 'id' \
+                or c[3][0] != 'num' or not 0 < c[3][1] <= 8:
+            return None
+        var = c[2][1]
+        if var not in self.locals or step[0] not in ('pre', 'post') or step[1] != '++' or step[2] != ('id', var):
+            return None
+        if var in self.assigned(body, set()):
+            return None
+        out = []
+        for s in states:
+            if s.env.get(var) != ('num', 0):
+                return None
+            cur = [s]
+            for n in range(c[3][1]):
+                nxt = []
+                for x in cur:
+                    if x.done or x.flow:
+                        nxt.append(x)
+                        continue
+                    x.env[var] = ('num', n)
+                    for r in self.run([body], [x]):
+                        if r.flow == 'continue':
+                            r.flow = None
+                        nxt.append(r)
+                cur = nxt
+            for x in cur:
+                if x.flow == 'break':
+                    x.flow = None
+                x.env[var] = ('num', c[3][1])
+                out.append(x)
+        return out
+
+
+def merge(states):
+    """States that end the same and whose conditions differ only in the polarity of one atom
+    become one without that atom (c and !c resolve away), until nothing more merges: an `if`
+    that changed nothing leaves no trace, so paths do not multiply by such ifs, and two
+    spellings that differ only in where an if stands give the same result."""
+    if len(states) < 2:
+        return states
+    groups = {}
+    for s in states:
+        k = (frozenset(s.env.items()), frozenset(s.stores.items()), tuple(s.effects), s.ret, s.done, s.flow,
+             frozenset(s.version.items()))
+        groups.setdefault(k, []).append(s)
+    out = []
+    for g in groups.values():
+        if len(g) == 1:
+            out += g
+            continue
+        conds = {frozenset(x.conds): x for x in g}
+        changed = True
+        while changed and len(conds) > 1:
+            changed = False
+            keys = list(conds)
+            for i, c1 in enumerate(keys):
+                for c2 in keys[i + 1:]:
+                    d = c1 ^ c2
+                    if len(d) == 2:
+                        (a1, p1), (a2, p2) = sorted(d, key=repr)
+                        if a1 == a2 and p1 != p2:
+                            st = conds.pop(c1)
+                            conds.pop(c2)
+                            nc = c1 & c2
+                            st.conds = sorted(nc, key=repr)
+                            conds[frozenset(nc)] = st
+                            changed = True
+                            break
+                    if c1 <= c2 and c1 != c2:       # c2 is implied by c1's wider condition: absorbed
+                        conds.pop(c2)
+                        changed = True
+                        break
+                if changed:
+                    break
+        out += list(conds.values())
+    return out
+
+
+class Fork(Exception):
+    def __init__(self, vs):
+        super().__init__('fork')
+        self.vs = vs
+
+
+# A search compares every candidate with one start, and never scores a text twice: the start is the
+# only summary worth keeping. A summary of a long body with many paths takes ~30 MB (0x131720: 1158
+# paths), so 256 of them filled a 2 GB memgate cap within two minutes of a search.
+SUMMARY_CACHE = 8
+
+
+@functools.lru_cache(maxsize=SUMMARY_CACHE)
+def _summary(body, types, facts):
+    try:
+        return summary_uncached(body, types, facts), None
+    except (Unsupported, TooMany, RecursionError, IndexError, Fork) as e:
+        return None, e
+
+
+def summary(body, types=(), facts=None):
+    """The set of path signatures of a body (see the module text); cached. facts: a Facts, for
+    the forms whose meaning depends on types (memset/memcpy extents, sign-bit tests)."""
+    sig, e = _summary(body, tuple(sorted(types)), facts)
+    if e is not None:
+        raise e
+    return sig
+
+
+def summary_uncached(body, types=(), facts=None):
+    toks = tokenize(body)
+    stmts = normalise(parse_block(toks, set(types)), facts)
+    r = Runner(())
+    r.arrays = set()
+    try:
+        states = r.run(stmts, [State()])
+    except Fork:
+        raise Unsupported('a forking expression inside a place')
+    sigs = set()
+    for s in states:
+        if s.flow:
+            raise Unsupported('break outside a loop')
+        sigs.add(s.signature())
+    return frozenset(sigs)
+
+
+def outcomes(sigs):
+    """outcome (effects, return value) -> [frozenset of (atom, polarity)] of the paths that reach it."""
+    out = {}
+    for conds, effects, ret in sigs:
+        out.setdefault((effects, ret), []).append(frozenset(conds))
+    return out
+
+
+def same_logic(oa, ob, samples=4096):
+    """Whether every assignment of the condition atoms reaches the same outcomes in both: the
+    conditions compared as formulas, so the order and the spelling of the tests do not matter."""
+    import itertools, random
+    atoms = sorted({a for o in (oa, ob) for cs in o.values() for c in cs for a, _ in c}, key=repr)
+    if not atoms:
+        return set(oa) == set(ob)
+    index = {a: n for n, a in enumerate(atoms)}
+    def compile_(o):
+        return [(key, [[(index[a], p) for a, p in c] for c in cs]) for key, cs in o.items()]
+    ca, cb = compile_(oa), compile_(ob)
+    def reach(c, bits):
+        return frozenset(key for key, cs in c if any(all(bits[i] == p for i, p in conj) for conj in cs))
+    if len(atoms) <= 12:
+        space = itertools.product((False, True), repeat=len(atoms))
+    else:
+        rng = random.Random(len(atoms))
+        space = ([rng.random() < 0.5 for _ in atoms] for _ in range(samples))
+    for bits in space:
+        if reach(ca, bits) != reach(cb, bits):
+            return False
+    return True
+
+
+def equivalent(a, b, types=(), facts=None):
+    """(True | False | None, why)."""
+    try:
+        sa = summary(a, types, facts)
+    except (Unsupported, TooMany, RecursionError, IndexError, Fork) as e:
+        return None, f'start not read: {type(e).__name__} {e}'
+    try:
+        sb = summary(b, types, facts)
+    except (Unsupported, TooMany, RecursionError, IndexError, Fork) as e:
+        return None, f'candidate not read: {type(e).__name__} {e}'
+    if sa == sb:
+        return True, ''
+    oa, ob = outcomes(sa), outcomes(sb)
+    if set(oa) == set(ob) and same_logic(oa, ob):
+        return True, ''
+    if set(oa) == set(ob):
+        return False, 'a path is taken under other conditions'
+    return False, describe(sa - sb, sb - sa)
+
+
+def describe(only_a, only_b):
+    """A short reason for a difference in the paths."""
+    def effects(sig):
+        return {e for e in sig[1]}
+    if only_a and only_b:
+        a = sorted(only_a, key=repr)[0]
+        b = min(only_b, key=lambda x: (len(set(x[0]) ^ set(a[0])), len(set(x[1]) ^ set(a[1])) + (x[2] != a[2])))
+        if a[2] != b[2]:
+            return f'a path returns another value: {show(a[2])} -> {show(b[2])}'
+        ea, eb = set(a[1]), set(b[1])
+        lost = [e for e in a[1] if e not in eb]
+        new = [e for e in b[1] if e not in ea]
+        if lost and not new:
+            return 'a path loses ' + show(lost[0])
+        if new and not lost:
+            return 'a path gains ' + show(new[0])
+        if lost:
+            return f'a path changes {show(lost[0])} to {show(new[0])}'
+        if a[1] != b[1]:
+            return 'a path changes the order of its effects'
+        return 'a path is taken under other conditions'
+    if only_a:
+        return f'{len(only_a)} path(s) of the start are gone'
+    return f'{len(only_b)} new path(s)'
+
+
+def show(v, depth=0):
+    if not isinstance(v, tuple) or depth > 6:
+        return str(v)
+    k = v[0]
+    if k == 'num':
+        return str(v[1])
+    if k == 'flt':
+        return f'{v[1]}f'
+    if k == 'id':
+        return v[1]
+    if k == 'read':
+        return show(v[1], depth + 1)
+    if k == 'bin':
+        return f'({show(v[2], depth + 1)} {v[1]} {show(v[3], depth + 1)})'
+    if k == 'store':
+        return f'the store {show(v[1], depth + 1)} = {show(v[2], depth + 1)}'
+    if k == 'call':
+        return f'the call {show(v[1], depth + 1)}({", ".join(show(a, depth + 1) for a in v[2])})'
+    if k in ('fn',):
+        return v[1]
+    if k == 'method':
+        return f'{show(v[1], depth + 1)}.{v[2]}'
+    if k == 'mem':
+        return f'{show(v[1], depth + 1)}{"->" if v[3] else "."}{v[2]}'
+    if k == 'idx':
+        return f'{show(v[1], depth + 1)}[{show(v[2], depth + 1)}]'
+    if k == 'result':
+        return f'{show(v[1], depth + 1)}(..)'
+    if k == 'local?':
+        return v[1]
+    return k

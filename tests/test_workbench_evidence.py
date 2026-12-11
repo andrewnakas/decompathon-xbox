@@ -131,6 +131,94 @@ def test_call_set_flags_argument_setup_in_another_order():
     assert s[a]['blame'] >= 1
 
 
+def test_call_set_names_a_call_ours_could_not_resolve():
+    a = 0x12000
+    retail = code(lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('e800000000'), bytes.fromhex('c3'))       # relocation left unfilled
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    assert s[evidence.UNRESOLVED]['ours'] == 1 and s[a]['ours'] == 0
+    assert not any(isinstance(t, int) and t > a for t in s)          # not a call to the next instruction
+
+
+def test_call_set_counts_each_differing_instruction_once():
+    # two calls of one callee whose windows overlap: the differing instruction between them is one
+    a = 0x12000
+    retail = code(lambda at: call(at, a), bytes.fromhex('6a01'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(lambda at: call(at, a), bytes.fromhex('6a02'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    assert len(evidence.differing_retail(ops)) == 1
+    assert s[a]['blame'] == 1
+
+
+def test_call_set_does_not_call_moved_instructions_around_equal_pushes_an_order():
+    a = 0x12000
+    # push 0; mov ecx, esi; push 0; call  against  push 0; push 0; mov ecx, esi; call: both arguments are 0
+    retail = code(bytes.fromhex('6a00' '8bce' '6a00'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('6a00' '6a00' '8bce'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    assert evidence.call_set(rx, ry, ops)[a]['setup'] == 'schedule'
+    # a lea that moved across a load of a struct copy, the pushes unchanged
+    retail = code(bytes.fromhex('8d5724' '8b4604' '894708' '52'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('8b4604' '8d5724' '894708' '52'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    assert evidence.call_set(rx, ry, ops)[a]['setup'] == 'schedule'
+    # the same two loads pushed in the other order: an argument order
+    retail = code(bytes.fromhex('8b4604' '50' '8b4e08' '51'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('8b4e08' '51' '8b4604' '50'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    assert evidence.call_set(rx, ry, ops)[a]['setup'] == 'order'
+
+
+def test_indirect_calls_are_told_apart_by_slot_global_table_local_and_register():
+    ins = evidence.raw(bytes.fromhex('ff5014'            # call [eax+0x14]
+                                     'ff9184000000'      # call [ecx+0x84]
+                                     'ff1530122000'      # call [0x201230]
+                                     'ff1485b0a11f00'    # call [eax*4+0x1fa1b0]
+                                     'ff542408'          # call [esp+8]
+                                     'ffd0'),            # call eax
+                       BASE)
+    got = [t for _, t in evidence.calls(ins)]
+    I = evidence.Indirect
+    assert got == [I('slot', 0x14), I('slot', 0x84), I('global', 0x201230), I('table', 0x1fa1b0),
+                   I('local', 0), I('reg', 0)]
+    assert str(got[0]) == '[slot +0x14]' and str(got[3]) == '[table 0x1fa1b0]'
+
+
+def test_call_set_counts_virtual_calls_per_vtable_slot():
+    # retail calls slot 0x14 twice, ours once and slot 0x18 once: the same number of indirect calls
+    retail = code(bytes.fromhex('8b01' 'ff5014' '8b01' 'ff5014' 'c3'))
+    ours = code(bytes.fromhex('8b01' 'ff5014' '8b01' 'ff5018' 'c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    slot = evidence.Indirect('slot', 0x14)
+    assert (s[slot]['retail'], s[slot]['ours']) == (2, 1)
+    other = evidence.Indirect('slot', 0x18)
+    assert (s[other]['retail'], s[other]['ours']) == (0, 1)
+    assert None not in s
+
+
+def test_call_set_skips_table_bytes_that_decode_as_a_call_outside_the_code():
+    a = 0x12000
+    retail = code(lambda at: call(at, a), bytes.fromhex('c3'), bytes.fromhex('e856eaf965'))   # table bytes after ret
+    ours = code(lambda at: call(at, a), bytes.fromhex('c3'), bytes(5))
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops, is_code=lambda t: FLOOR <= t < 0x20000)
+    assert set(s) == {a}
+    assert len(evidence.call_set(rx, ry, ops)) == 2              # without the predicate it reads as a call
+
+
+def test_call_set_pairs_an_indirect_call_only_with_a_call():
+    # an indirect call aligned with a non-call instruction is not a paired call whose setup is compared
+    slot = evidence.Indirect('slot', 0x14)
+    retail = code(bytes.fromhex('6a01' '6a02' 'ff5014' 'c3'))
+    ours = code(bytes.fromhex('6a02' '6a01' '8b4014' 'c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    assert s[slot]['ours'] == 0 and s[slot]['setup'] == ''
+
+
 # ------------------------------------------------------------------ frames
 
 def test_frame_cells_report_two_locals_exchanged():
@@ -160,3 +248,49 @@ def test_global_block_ends_when_the_register_is_written():
     is_data = lambda v: v >= 0x20000
     data = bytes.fromhex('b900000200' '8b4908' '8b4110' 'c3')      # mov ecx, g; mov ecx, [ecx+8]; mov eax, [ecx+0x10]
     assert evidence.global_blocks(evidence.raw(data, BASE), is_data) == {0x20000: [8]}
+
+
+# ------------------------------------------------------------------ names in `xbx calls`
+
+def _fake_tree(monkeypatch, tmp_path, files, shared=None):
+    import types
+    from xbx.workbench import cli, scorer
+    paths = {}
+    for tier, name, text in files:
+        d = tmp_path / tier
+        d.mkdir(exist_ok=True)
+        (d / name).write_text(text)
+        paths.setdefault(tier, []).append((int(name[5:13], 16), str(d / name)))
+    project = types.SimpleNamespace(root=str(tmp_path), shared_symbols=dict(shared or {}),
+                                    units=lambda tier: sorted(paths.get(tier, [])))
+    monkeypatch.setattr(scorer, 'session', lambda: (project, None, None))
+    cli._TREE_SYMBOLS.clear()
+    return cli
+
+
+def test_tree_symbols_reads_every_units_sym_lines_and_the_shared_table(monkeypatch, tmp_path):
+    cli = _fake_tree(monkeypatch, tmp_path, [
+        ('matched', 'func_00011000.cpp', '/* sym: ??0Foo@@QAE@XZ = 0x12340 */\nvoid func_00011000() {}\n'),
+        ('nonmatching', 'func_00012000.cpp', '/* sym: ??1Foo@@QAE@XZ = 0x12380 */\n'
+                                             '/* sym: ??0Foo@@QAE@XZ = 0x99999 */\nvoid func_00012000() {}\n'),
+    ], shared={'_memset': 0x1b0000})
+    tree = cli.tree_symbols()
+    assert tree['??0Foo@@QAE@XZ'] == 0x12340          # the first line read wins
+    assert tree['??1Foo@@QAE@XZ'] == 0x12380
+    assert tree['_memset'] == 0x1b0000
+
+
+def test_guessed_names_only_what_nothing_in_the_tree_maps(monkeypatch, tmp_path):
+    import types
+    cli = _fake_tree(monkeypatch, tmp_path, [
+        ('matched', 'func_00011000.cpp', '/* sym: ??0Foo@@QAE@XZ = 0x12340 */\n'),
+    ])
+    verdict = types.SimpleNamespace(assumed={'??0Foo@@QAE@XZ': 0x12340, '??0Bar@@QAE@XZ': 0x15000})
+    assert cli.guessed(verdict) == ['??0Bar@@QAE@XZ']
+
+
+def test_call_gaps_lists_only_targets_called_a_different_number_of_times():
+    from xbx.workbench import cli
+    slot = evidence.Indirect('slot', 0x14)
+    found = {0x12000: dict(retail=2, ours=2), slot: dict(retail=3, ours=2), 0x13000: dict(retail=0, ours=1)}
+    assert sorted(cli.call_gaps(found), key=str) == sorted([(slot, 3, 2), (0x13000, 0, 1)], key=str)
