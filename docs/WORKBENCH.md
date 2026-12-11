@@ -303,14 +303,22 @@ moves.
 | command | example | what it prints |
 | --- | --- | --- |
 | `callsites ADDR` | `xbx callsites 00011070` | every retail call of the function: each argument (constant, a local's address, a narrow value widened with `movzx`/`movsx`, a float stored with `fstp [esp]`, a member, a global), what `ecx` and `edx` hold, who pops the stack, a per-argument summary, and the declaration the tree uses. Matched callers are marked: read how their source writes the call |
-| `calls ADDR [FILE]` | `xbx calls 00011070` | call targets of retail and ours with their counts, the differing retail instructions within `--window` (default 8) instructions of its retail calls (each counted once), and the setup: `order` where the call pushes retail's argument values in another order, `schedule` where only the instructions around the pushes moved, `differs` otherwise |
+| `calls ADDR [FILE]`, `calls --all` | `xbx calls 00011070` | call targets of retail and ours with their counts, the differing retail instructions within `--window` (default 8) instructions of its retail calls (each counted once), and the setup: `order` where the call pushes retail's argument values in another order, `schedule` where only the instructions around the pushes moved, `differs` otherwise. Indirect calls are counted per form: `[slot +0x14]` (a virtual call through that vtable slot, or a function pointer member), `[global data_X]`, `[table data_X]` (an entry of a pointer table), `[local]`, `[reg]`. `--all` compiles every non-matching unit and prints one line for each whose counts differ (`target:retail/ours`), a sweep for calls one side merged, duplicated or inlined |
 | `frame ADDR [FILE]` | `xbx frame 00011070` | every stack cell each side touches (offsets from esp at entry: `-0x10` a local, `arg+0x4` the first argument), paired through the aligned listing, with access size and counts; `MOVED` cells and exchanged pairs |
 | `blocks ADDR [FILE]` | `xbx blocks 00011070` | globals one side reaches through a base register (`mov ecx, offset g; mov [ecx+8], eax`), against the addresses the other side names directly |
 
 They run on the same compile as `diff` (`calls`, `frame` and `blocks`) or
 on retail and the function table alone (`callsites`). Our side's call
 targets and global addresses come from the object's relocations, resolved
-as the match resolves them.
+as the match resolves them, with one addition: a name the unit does not map
+(a constructor's decorated name, say) is looked up in every unit's
+`/* sym: */` lines and the shared table before the match's fallback, which
+gives it the address retail has at the same place. That fallback makes a
+wrong callee read as the right one, so `calls` names every symbol that only
+it resolved (`guessed:` in `--all`): map those before trusting their counts.
+The unit's own function is the one named `func_ADDR` (a
+`func_ADDR_helper` in the same object is a different function), as in the
+match.
 
 ### The strategies, and the command that finds each
 
@@ -717,3 +725,140 @@ matches these techniques come from kept to: no `volatile`, no
 dead locals, names that describe behaviour. `search` holds its candidates to
 the same (see above), and flags a result that adds a one-use local without
 reaching a match.
+
+## Equivalence: bisim
+
+`xbx bisim ADDR [FILE]` or `xbx bisim UNIT.cpp` compiles the unit and asks
+whether it does what retail does, not how close its bytes are. Use it on
+every unit before it goes to the non-matching tier, and on the tier itself
+now and then: a score-driven search never sees a constant one ulp off or a
+test that is wrong only for a NaN, because those change one or two bytes.
+
+An earlier draft of one unit, with a degrees-to-angle constant spelled
+`182.04444f` where retail has `182.04445f` (fuzzy score unchanged by the fix):
+
+    $ xbx bisim 000B8A60 draft.cpp
+    bisim 000B8A60 draft.cpp: 101 path pairs walked; 0 control/NaN difference(s), 9 path(s) with a value on one side, 4 token(s) on one side of the whole function
+    VALUE    retail +0x2d6  ours +0x2db  (entry/f/case3/t/f/f)
+             retail: =4:43360b61
+             ours:   =4:43360b60
+    one-sided tokens (fields [off], immediates #, addresses @, constants =size:value):
+      retail only: =4:43360b61 (182.04445) =4:c3360b61 (-182.04445)
+      ours only:   =4:43360b60 (182.04443) =4:c3360b60 (-182.04443)
+
+What it does (xbx/workbench/bisim.py):
+
+- **The walk.** Both control-flow graphs are walked in lockstep from the
+  entry. Unconditional jumps are followed, so block order, tail merging and
+  jump threading do not matter. A conditional branch must test the same
+  condition on both sides; `je` against `jne` pairs retail's taken arm with
+  our fall-through. Calls are sync points, returns and tail calls must agree,
+  and a switch is compared case by case through both tables (a byte index
+  table included). The path printed with each finding (`entry/f/case3/t`)
+  is how to get there: false, case 3, taken.
+- **x87 compares.** A branch on `fnstsw ax; test ah, M; jcc` (or
+  `and ah, M; cmp ah, K`) is read as the set of compare outcomes that take
+  it, out of less, equal, greater and unordered. Sides that agree on the
+  ordered outcomes but not on unordered are reported as `NAN`: `x < c`
+  (`test ah, 5; jp`) against `!(x >= c)` (`test ah, 1; jne`).
+- **Values per path (`VALUE`).** Between control points, instructions are
+  compared with registers as R and stack offsets as S (an `ebp` frame
+  included). A field reached through a register that `lea` moved is written
+  at its offset from where the register came from. For each path, the
+  tokens that carry meaning (field offsets `4:[0x48]`, immediates `#0x134`,
+  globals and call targets `@001EB938`, constants `=4:43360b61`) are
+  compared as sets; a token one side has on a path is excused when the other
+  side has it on an enclosing or enclosed path (hoisted or sunk), or when
+  this side has it in both arms of the branch above and the other side in
+  one (computed before the branch). One arm alone is not excused: that is
+  how an inverted test shows when the arms otherwise look alike.
+- **Constants by value.** A read of memory nothing writes (a section without
+  the writable flag) is keyed by the bytes it reads: retail's from the
+  image, ours from our own object (`__real@...`) or from the image for an
+  `extern` constant. Float values are printed in their shortest spelling.
+  Our other blocks (strings, vtables, EH handler stubs) count as the address
+  the matcher placed them at only when retail's bytes there are ours,
+  relocation fields aside.
+- **Selects.** A branch on one side whose two arms differ only in the
+  constant they put somewhere and then meet (`jg; push 0 / push 1`) is read
+  as the `setcc` the other side has.
+- **One-sided tokens.** The same tokens over the whole function: present on
+  one side only.
+
+Exit status 1 when anything is flagged, 0 when the walk agrees everywhere
+and no token is one-sided. `--all` also prints the differing segments that
+only reorder.
+
+What it flags that is still codegen (read the segment before changing the
+source), from a pass over 349 non-matching units of one project:
+
+- the same counter compared signed on one side and unsigned on the other
+  (`jl` against `jb`) for a range where both agree;
+- `?:` or `if` arms the compiler duplicated, or call tails it cross-jumped,
+  on one side only;
+- a pointer strength-reduced (`add R, 0x134` per step) against an index
+  multiplied (`imul R, R, 0x134`);
+- a sign-bit test written `and 0x80000000; je` against `test; jns`, or a
+  word read against a masked dword read;
+- the link-time convention of a `conv` row (`ret` against `ret 0xc`).
+
+What it does not see: anything the walk cannot pair (it reports a CONTROL
+difference and stops that path), loop-carried values (each segment is read
+on its own), and stores through pointers it cannot tell apart.
+
+## Small models: objdis
+
+`xbx objdis FILE.cpp [NAME...]` compiles a scratch file with the project's
+flags and lists every function in it; `xbx objdis FILE.obj` reads an object
+`xbx cc` wrote. It is for questions about the compiler rather than about one
+retail function (does a constant stay in a register with five uses across
+calls, when do two locals share a slot): a few functions in a file, no
+retail counterpart, so `xbx diff` and `xbx asm` do not apply. Offsets are per
+function, relocation targets are named after the instruction, alignment nops
+are kept, and switch tables are listed as data:
+
+    $ xbx objdis models.cpp w6v
+    ?w6v@@YAXPAUS@@@Z:  (0x80 bytes)
+      0000  push esi
+      0001  mov esi, dword ptr [esp + 8]
+      0005  mov eax, dword ptr [esi + 0x20]
+      0008  cmp eax, 5
+      000b  ja 0x65
+      000d  jmp dword ptr [eax*4]  ; $L377
+      0014  call 0x19  ; ?q@@YAHXZ
+      0019  mov dword ptr [esi], 4
+      ...
+      0068  dd $L309 (+0x14)
+
+`objdump -d` on the same object restarts decoding at every `$L` label the
+compiler leaves in the symbol table, inside instructions too, so its listing
+of these objects is mostly `.byte` and wrong instructions.
+
+## Switch case order: cases
+
+`xbx cases ADDR [FILE]` or `xbx cases UNIT.cpp` compiles the unit and compares
+the order of its switch case bodies with retail's. The compiler lays out case
+bodies in source order, so where retail's jump table sends case 0x50 to a body
+that comes before case 0x30's, the source has `case 0x50` first. Every table
+jump (through a byte map too) is read case by case on both sides; each
+distinct target is a body, named by the cases it serves; the bodies are put
+in address order and the fewest that explain the difference are listed:
+
+    $ xbx cases 0014DB70 draft.cpp
+    cases 0014DB70 draft.cpp: 2 switch(es) in retail, 2 in ours; order differs
+      switch 1 at +0x26 / +0x35 (retail / ours), 7 / 7 case(s)
+      switch 2 at +0x198 / +0x131 (retail / ours), 113 / 113 case(s)
+      placed differently: 2:0x11..0x7f (105), 2:0x30, 2:0x40, 2:0x10
+      retail bodies: 1:0x1 ... 2:0x11..0x7f (105) 2:0x20 2:0x50 2:0x60 2:0x70 2:0x80 2:0x30 2:0x40 2:0x10
+      ours bodies:   1:0x1 ... 2:0x10 2:0x20 2:0x30 2:0x40 2:0x50 2:0x60 2:0x70 2:0x80 2:0x11..0x7f (105)
+
+`2:0x30` is case 0x30 of the second switch; `0x11..0x7f (105)` is one body
+that 105 cases share (here the default). A body serving a set of cases that
+only one side has a body for is listed as `bodies retail only` / `ours only`:
+a whole run of those shifted by one is a wrong set of case labels
+(func_00129180 had its phase switch one label off), two cases sharing a body
+on one side only are merged on that side (identical bodies under separate
+labels are merged by the compiler; grouped labels give a range compare
+instead). Case values are the table index plus the bias the code subtracts
+before the jump. Switches compiled to compare sequences have no table and are
+not listed. Exit status 1 when the order differs.
