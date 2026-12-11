@@ -223,3 +223,15 @@ def test_permute_lib_mutations_keep_the_signature():
             if out and out != body:
                 seen.add(fn.__name__)
     assert {'mut_swap_operands', 'mut_swap_if_else'} <= seen
+
+
+def test_move_statement_reads_each_line_s_control_once(monkeypatch):
+    # a long run of stores has thousands of moves over the same lines: each line's
+    # "whole body of an if" test is made once, not once per move it lies in
+    body = '{\n' + ''.join(f'    a[{k}] = b[{k}];\n' for k in range(200)) + '}'
+    calls = []
+    real = permute_lib._controlled
+    monkeypatch.setattr(permute_lib, '_controlled', lambda body, pos: calls.append(pos) or real(body, pos))
+    out = permute_lib.mut_move_statement(body, random.Random(0))
+    assert out and out != body and sorted(out.split('\n')) == sorted(body.split('\n'))
+    assert len(calls) <= 200

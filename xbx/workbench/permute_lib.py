@@ -1429,8 +1429,17 @@ def mut_move_statement(body, rng, context=None):
                 if abs(j - i) >= 2:
                     moves.append((i, j))
                 j += step
-    moves = [(i, j) for i, j in moves
-             if not any(_controlled(body, _line_start(lines, k)) for k in range(min(i, j), max(i, j) + 1))]
+    starts, at = [], 0                                  # each line's first character, once (a long body has
+    for l in lines:                                     # thousands of moves over the same few lines)
+        starts.append(at + len(_indent(l)))
+        at += len(l) + 1
+    controlled = {}
+
+    def ctl(k):
+        if k not in controlled:
+            controlled[k] = _controlled(body, starts[k])
+        return controlled[k]
+    moves = [(i, j) for i, j in moves if not any(ctl(k) for k in range(min(i, j), max(i, j) + 1))]
     if not moves:
         return None
     i, j = rng.choice(moves)

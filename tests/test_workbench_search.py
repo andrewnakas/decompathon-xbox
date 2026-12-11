@@ -201,6 +201,61 @@ def test_search_stops_where_the_body_is_not_what_differs(bench, monkeypatch):
     assert not list(bench.out.glob('*.cpp'))
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """search.py's clock, moved on by hand: a slow step is one that moves it."""
+    now = [1000.0]
+    monkeypatch.setattr(search, 'time', types.SimpleNamespace(time=lambda: now[0], strftime=lambda f: '00:00:00 '))
+    return now
+
+
+def slow(fn, now, seconds):
+    def run(body, cx):
+        now[0] += seconds
+        return fn(body, cx)
+    run.__name__ = fn.__name__
+    return run
+
+
+def test_the_time_limit_holds_while_the_first_round_s_candidates_are_made(bench, clock):
+    # 836F0 (2,137 B): one mutator took minutes over the start's body and the search ran 7.5 min past
+    # a 170 s limit with nothing scored. The limit is checked between mutators and between candidates.
+    lines = []
+    s = search.Search(ADDR, seconds=170, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
+                      log=lines.append)
+    s.mutators = [slow(m, clock, 100) for m in s.mutators]
+    t0 = clock[0]
+    best = s.run()
+    assert clock[0] - t0 == 200                  # two mutators made their candidates, the third was not started
+    assert best.body == s.body0 and not best.v['match']
+    assert [o for o, _ in bench.scored] == ['search:start', 'search:start']   # as written, braces on their own lines
+    assert any(l.startswith('== done 00011070') for l in lines)
+    assert not any('neighbourhood exhausted' in l for l in lines)   # cut short, not exhausted
+
+
+def test_the_time_limit_is_checked_between_the_candidates_of_a_round(bench, clock, monkeypatch):
+    checks = []
+    real = search.equiv.equivalent
+
+    def equivalent(a, b):                        # a slow equivalence check, as on a long body
+        checks.append(b)
+        clock[0] += 30
+        return real(a, b)
+    monkeypatch.setattr(search.equiv, 'equivalent', equivalent)
+    s = search.Search(ADDR, seconds=100, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
+                      log=lambda l: None)
+    s.run()
+    assert 1 <= len(checks) <= 4                 # 100 s at 30 s a candidate, not the round's 12
+    assert [o for o, _ in bench.scored] == ['search:start', 'search:start']   # drawn after the limit: not compiled
+
+
+def test_without_a_time_limit_the_candidates_are_all_made(bench):
+    s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref'}, log=lambda l: None)
+    s.w = {m.__name__: 1.0 for m in s.mutators}
+    st = s.begin()
+    assert s.deadline == 0 and set(s.neighbours(st)) == {'loop_forms', 't2_byref'} and not st.unmade
+
+
 def test_search_needs_a_unit_with_the_function(bench, tmp_path):
     with pytest.raises(ValueError):
         search.Search(0x12340)                                   # no unit in the tree

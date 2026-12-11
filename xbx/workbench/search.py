@@ -42,7 +42,7 @@ PRIORS = dict(swap_stores=3.0, up_reorder=1.5, up_move_statement=1.5, up_reorder
 
 class State:
     __slots__ = ('body', 'text', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'exhausted',
-                 'targets')
+                 'targets', 'unmade')
 
     def __init__(self, body, text, v, flags, path, order):
         self.body, self.text, self.v = body, text, v
@@ -51,6 +51,7 @@ class State:
         self.flags, self.path, self.order = flags, path, order
         self.expanded, self.pending, self.exhausted = 0, None, False
         self.targets = None       # body lines whose code differs from retail's (Search.targets)
+        self.unmade = []          # mutators whose candidates are not made yet (Search.neighbours)
 
 
 def fmt(v):
@@ -118,7 +119,7 @@ class Search:
         self.region = True                          # draw candidates in differing regions first
         self.compiles = 0
         self.written = 0
-        self.deadline = 0
+        self.deadline = 0                           # set by run(); 0: no time limit (neighbours, draw called alone)
         self.classes, self.hint_keys = [], set()
         self.conflicts = []                         # the best MATCH's declarations the tree has otherwise
         self.final = None                           # the state run() returns
@@ -293,14 +294,23 @@ class Search:
             q += 1
         return any(p - 2 <= t <= len(a) - q + 1 for t in targets)
 
+    def late(self):
+        """Whether run()'s time limit has passed."""
+        return bool(self.deadline) and time.time() > self.deadline
+
     def neighbours(self, st):
-        if st.pending is None:
-            st.pending = {}
+        """st's candidates by mutator, made once per state. When the time limit passes part way
+        (a long body makes some mutators slow), the rest are made by a later call."""
+        if st.pending is None or st.unmade:
+            if st.pending is None:
+                st.pending = {}
+                st.unmade = [m for m in self.mutators if self.w.get(m.__name__, 0) > 0]
             targets = self.targets(st)
             lines = st.body.split('\n')
-            for m in self.mutators:
-                if self.w.get(m.__name__, 0) <= 0:
-                    continue
+            while st.unmade:
+                if self.late():
+                    break
+                m = st.unmade.pop(0)
                 try:
                     cands = m(st.body, self.cx)
                 except Exception:  # noqa: BLE001  (text the model cannot read)
@@ -321,8 +331,12 @@ class Search:
         return st.pending
 
     def draw(self, st):
+        """A candidate of st not seen before, or None: st is then exhausted, unless the time
+        limit passed (the candidates are checked one at a time, each against the limit)."""
         pend = self.neighbours(st)
         while pend:
+            if self.late():
+                return None
             names = list(pend)
             # diminishing returns: a mutator that keeps producing neutral moves gives way
             name = self.rng.choices(names, [self.w[n] / (1 + self.tries[n] / 300) ** 0.5 for n in names])[0]
@@ -339,6 +353,8 @@ class Search:
                     self.refused[name] += 1
                     continue
             return body, name, note
+        if self.late() or st.unmade:
+            return None
         st.exhausted = True
         return None
 
@@ -532,6 +548,8 @@ class Search:
             items = []
             ranks = [1.0 / (1 + r) / (1 + s.expanded / 40) for r, s in enumerate(beam)]
             for _ in range(self.per_round):
+                if self.late():
+                    break
                 for _ in range(len(beam) + 2):
                     live = [(s, w) for s, w in zip(beam, ranks) if not s.exhausted]
                     if not live:
@@ -542,8 +560,8 @@ class Search:
                         st.expanded += 1
                         items.append((got[0], st, got[1], got[2]))
                         break
-            if not items:
-                continue
+            if not items or self.late():
+                continue            # what was drawn after the time limit is not compiled
             for (body, parent, mut, note), text, v in self.score(items):
                 self.tries[mut] += 1
                 if 'error' in v:
