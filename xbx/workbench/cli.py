@@ -13,6 +13,7 @@
 Retail's evidence outside the body (workbench/evidence.py; docs/WORKBENCH.md, "Strategies outside the body"):
     xbx callsites ADDR               how every retail caller sets up this function's arguments
     xbx calls ADDR [FILE]            call targets retail against ours, and the differences around each call
+    xbx calls --all                  every non-matching unit whose call counts differ, one line each
     xbx frame ADDR [FILE]            stack cells retail against ours: locals the frame packer ordered differently
     xbx blocks ADDR [FILE]           globals one side reaches through a base register (a struct in the source)
 
@@ -273,6 +274,33 @@ def _pops(project):
     return pops
 
 
+_TREE_SYMBOLS = {}
+
+
+def tree_symbols():
+    """{decorated name: address} from every /* sym: */ line of the tree's units (both tiers; the first
+    line read wins) and the shared symbol table: names a unit uses without mapping them itself."""
+    project = scorer.session()[0]
+    key = project.root
+    if key not in _TREE_SYMBOLS:
+        from .. import units
+        out = {}
+        for tier in ('matched', 'nonmatching'):
+            for _, path in project.units(tier):
+                for m in units.SYM.finditer(scorer.read(path)):
+                    out.setdefault(m.group(1), int(m.group(2), 16))
+        out.update(project.shared_symbols)
+        _TREE_SYMBOLS[key] = out
+    return _TREE_SYMBOLS[key]
+
+
+def guessed(verdict):
+    """Names ours calls or uses whose address only retail's bytes at the same place gave (no mapping in the
+    unit, the shared table or any unit's sym line): what the listing shows there is retail's, not evidence."""
+    tree = tree_symbols()
+    return sorted(n for n in verdict.assumed if n not in tree)
+
+
 def linked_ours(verdict):
     """Our function's bytes as the linker would place them at retail's address: every relocation field
     holds the address its symbol resolved to (the field is left as it is when nothing resolves it), and
@@ -299,7 +327,11 @@ def linked_ours(verdict):
             if b is not None and b.key in verdict.placement:
                 target = verdict.placement[b.key] + offset - b.start + (0 if section_symbol else addend)
         else:
-            known = verdict.links.get(sym.name) or verdict.assumed.get(sym.name)
+            known = verdict.links.get(sym.name)
+            if known is None:
+                # a name the unit does not map: another unit's sym line, before the address the match took
+                # from retail at the same place (which would make a wrong callee look right)
+                known = tree_symbols().get(sym.name, verdict.assumed.get(sym.name))
             hit = units.placeholder(sym.name)
             known = known if known is not None else (hit[1] if hit else None)
             if known is not None:
@@ -337,8 +369,12 @@ def _sides(addr, path):
 
 
 def _name(project, a):
-    if a is None:
-        return '(indirect)'
+    if isinstance(a, evidence.Indirect):
+        if a.kind == 'global' or a.kind == 'table':
+            s = project.image.section_at(a.value)
+            if s is not None and s.name not in project.code_sections:
+                return f'[{a.kind} data_{a.value:08X}]'
+        return str(a)
     if a == evidence.UNRESOLVED:
         return '(no address)'
     row = project.rows.get(a)
@@ -401,28 +437,39 @@ def cmd_callsites(a):
 
 
 def cmd_calls(a):
+    if a.all:
+        return _calls_all(a)
+    if a.addr is None:
+        sys.exit('error: give ADDR, or --all')
     project = scorer.session()[0]
     verdict, v, rx, ry, ops = _sides(a.addr, source(a))
-    found = evidence.call_set(rx, ry, ops, a.window)
+    found = evidence.call_set(rx, ry, ops, a.window, code_target(project))
     if not found:
         print('no calls on either side')
         return
     rank = sorted(found.items(), key=lambda kv: (-(kv[1]['retail'] != kv[1]['ours']), -kv[1]['blame'],
-                                                  kv[0] if isinstance(kv[0], int) else 0))
-    print(f'{"target":<16} retail ours  differing-around  setup')
+                                                  _name(project, kv[0])))
+    width = max(16, max(len(_name(project, t)) for t in found))
+    print(f'{"target":<{width}} retail ours  differing-around  setup')
     for t, e in rank:
-        print(f'{_name(project, t):<16} {e["retail"]:>6} {e["ours"]:>4}  {e["blame"]:>16}  {e["setup"]}')
+        print(f'{_name(project, t):<{width}} {e["retail"]:>6} {e["ours"]:>4}  {e["blame"]:>16}  {e["setup"]}')
     print()
+    for name in guessed(verdict):
+        print(f'- {name}: nothing maps it (not the unit, the shared table or any unit\'s sym line), so its address '
+              'is the one retail has at the same place: calls of it agree with retail by construction.')
     for t, e in rank:
         n = _name(project, t)
         if t == evidence.UNRESOLVED:
             print(f'- ours calls {e["ours"]}x a symbol the match gives no address (the problems of `xbx score` name '
                   'it): declare it as the tree does, or map it, before reading anything else here.')
             continue
-        if t is None:
+        if isinstance(t, evidence.Indirect):
+            if e['retail'] != e['ours']:
+                print(f'- indirect {n}: called {e["retail"]}x by retail and {e["ours"]}x by ours: identical call '
+                      'blocks merged on one side and kept apart on the other, or a call through another slot.')
             if e['setup'] == 'order':
-                print('- an indirect call (a virtual or a function pointer) is set up with retail\'s instructions in '
-                      'another order: the argument order of that call, or of the expression that fetches its target.')
+                print(f'- indirect {n}: set up with retail\'s instructions in another order: the argument order '
+                      'of that call, or of the expression that fetches its target.')
             continue
         if e['retail'] and not e['ours']:
             print(f'- {n}: retail calls it {e["retail"]}x, ours never: our compile expanded it inline (its body '
@@ -443,6 +490,49 @@ def cmd_calls(a):
         t, e = max(top, key=lambda kv: kv[1]['blame'])
         print(f'- most differing instructions around the calls of {_name(project, t)} ({e["blame"]}): when the body '
               f'around them already reads right, the callee\'s prototype is the suspect: `xbx callsites {t:08X}`.')
+
+
+def code_target(project):
+    """is_code for evidence.call_set: whether an address is in one of the image's code sections."""
+    def is_code(t):
+        sec = project.image.section_at(t)
+        return sec is not None and sec.name in project.code_sections
+    return is_code
+
+
+def call_gaps(found):
+    """[(target, retail count, ours count)] of the targets the two sides call a different number of times."""
+    return [(t, e['retail'], e['ours']) for t, e in found.items() if e['retail'] != e['ours']]
+
+
+def _calls_all(a):
+    """One line per non-matching unit whose call counts differ: the targets, retail/ours."""
+    import contextlib, io
+    project = scorer.session()[0]
+    items = [(addr, path) for addr, path in project.units('nonmatching')
+             if addr in project.rows]
+    shown = 0
+    for addr, path in items:
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                verdict, v, rx, ry, ops = _sides(addr, path)
+        except SystemExit as e:
+            print(f'{addr:08X} skipped: {str(e.code).splitlines()[-1].strip() if e.code else "no code"}')
+            continue
+        except ToolError as e:
+            print(f'{addr:08X} skipped: {str(e).splitlines()[0] if str(e) else "the compile failed"}')
+            continue
+        found = evidence.call_set(rx, ry, ops, a.window, code_target(project))
+        gaps = sorted(call_gaps(found), key=lambda g: _name(project, g[0]))
+        guess = guessed(verdict)
+        if gaps or guess:
+            shown += 1
+            total = lambda side: sum(e[side] for e in found.values())
+            print(f'{addr:08X} {total("retail")} {total("ours")} '
+                  + ' '.join(f'{_name(project, t)}:{r}/{o}' for t, r, o in gaps)
+                  + (f'  guessed: {" ".join(guess)}' if guess else ''))
+    print(f'{shown} of {len(items)} units call some target a different number of times (retail/ours), or use '
+          'a name only retail\'s bytes give an address; `xbx calls ADDR` reads one.')
 
 
 def cmd_frame(a):
@@ -642,10 +732,12 @@ def parser():
     q.add_argument('--top', type=int, default=30, help='call sites listed (default 30)')
     for name in ('calls', 'frame', 'blocks'):
         q = sub.add_parser(name)
-        q.add_argument('addr', type=address, metavar='ADDR')
+        q.add_argument('addr', type=address, metavar='ADDR', nargs='?' if name == 'calls' else None)
         q.add_argument('file', nargs='?', metavar='FILE', help='a variant file (default: the unit in the tree)')
         if name == 'calls':
             q.add_argument('--window', type=int, default=8, help='instructions counted before and after a call')
+            q.add_argument('--all', action='store_true',
+                           help='every non-matching unit: one line each where the call counts differ')
     q = sub.add_parser('search')
     q.add_argument('addr', type=address, metavar='ADDR')
     q.add_argument('--start', metavar='FILE', help='the unit to start from (default: the unit in the tree)')

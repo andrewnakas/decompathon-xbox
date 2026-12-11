@@ -196,13 +196,13 @@ class Search:
             return None
         finally:
             os.remove(path)
-        found = evidence.call_set(rx, ry, ops)
+        found = evidence.call_set(rx, ry, ops, is_code=wcli.code_target(self.project))
         differing = len(evidence.differing_retail(ops))    # what blame counts: retail's side, each once
         notes = []
         if found.pop(evidence.UNRESOLVED, None):
             notes.append('ours calls a symbol with no address (the problems name it): fix that first')
         for t, e in found.items():
-            name = f'{t:08X}' if t is not None else 'an indirect call'
+            name = f'{t:08X}' if isinstance(t, int) else f'the indirect call {t}'
             if e['retail'] != e['ours']:
                 notes.append(f'{name} called {e["retail"]}x by retail, {e["ours"]}x by ours')
             elif e['setup'] == 'order':
@@ -211,7 +211,7 @@ class Search:
         if differing >= NEAR_CALLS_MIN and blame * 2 >= differing and not notes:
             t = max(found, key=lambda k: found[k]['blame'])
             notes.append(f'{blame} of {differing} differing retail instructions are next to calls of '
-                         + (f'{t:08X}' if t is not None else 'an indirect call'))
+                         + (f'{t:08X}' if isinstance(t, int) else f'the indirect call {t}'))
         if not notes:
             return None
         return ('the difference points outside the body (xbx calls / callsites ' + f'{self.addr:08X}): '

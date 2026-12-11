@@ -273,14 +273,22 @@ moves.
 | command | example | what it prints |
 | --- | --- | --- |
 | `callsites ADDR` | `xbx callsites 00011070` | every retail call of the function: each argument (constant, a local's address, a narrow value widened with `movzx`/`movsx`, a float stored with `fstp [esp]`, a member, a global), what `ecx` and `edx` hold, who pops the stack, a per-argument summary, and the declaration the tree uses. Matched callers are marked: read how their source writes the call |
-| `calls ADDR [FILE]` | `xbx calls 00011070` | call targets of retail and ours with their counts, the differing retail instructions within `--window` (default 8) instructions of its retail calls (each counted once), and the setup: `order` where the call pushes retail's argument values in another order, `schedule` where only the instructions around the pushes moved, `differs` otherwise |
+| `calls ADDR [FILE]`, `calls --all` | `xbx calls 00011070` | call targets of retail and ours with their counts, the differing retail instructions within `--window` (default 8) instructions of its retail calls (each counted once), and the setup: `order` where the call pushes retail's argument values in another order, `schedule` where only the instructions around the pushes moved, `differs` otherwise. Indirect calls are counted per form: `[slot +0x14]` (a virtual call through that vtable slot, or a function pointer member), `[global data_X]`, `[table data_X]` (an entry of a pointer table), `[local]`, `[reg]`. `--all` compiles every non-matching unit and prints one line for each whose counts differ (`target:retail/ours`), a sweep for calls one side merged, duplicated or inlined |
 | `frame ADDR [FILE]` | `xbx frame 00011070` | every stack cell each side touches (offsets from esp at entry: `-0x10` a local, `arg+0x4` the first argument), paired through the aligned listing, with access size and counts; `MOVED` cells and exchanged pairs |
 | `blocks ADDR [FILE]` | `xbx blocks 00011070` | globals one side reaches through a base register (`mov ecx, offset g; mov [ecx+8], eax`), against the addresses the other side names directly |
 
 They run on the same compile as `diff` (`calls`, `frame` and `blocks`) or
 on retail and the function table alone (`callsites`). Our side's call
 targets and global addresses come from the object's relocations, resolved
-as the match resolves them.
+as the match resolves them, with one addition: a name the unit does not map
+(a constructor's decorated name, say) is looked up in every unit's
+`/* sym: */` lines and the shared table before the match's fallback, which
+gives it the address retail has at the same place. That fallback makes a
+wrong callee read as the right one, so `calls` names every symbol that only
+it resolved (`guessed:` in `--all`): map those before trusting their counts.
+The unit's own function is the one named `func_ADDR` (a
+`func_ADDR_helper` in the same object is a different function), as in the
+match.
 
 ### The strategies, and the command that finds each
 

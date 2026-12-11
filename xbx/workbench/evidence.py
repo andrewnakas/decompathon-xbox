@@ -427,23 +427,66 @@ def summarise_sites(sites, callee_pops=None):
 UNRESOLVED = 'unresolved'     # the target of a call whose relocation the match could not resolve
 
 
+class Indirect(collections.namedtuple('Indirect', 'kind value')):
+    """The target of an indirect call, as precise as the instruction tells it:
+    ('slot', d)   call [reg+d]: a virtual call through vtable slot d (or a function pointer member at d)
+    ('global', a) call [a]: a function pointer in a global (an import, or a hook)
+    ('table', a)  call [reg*n+a]: an entry of the function pointer table at a
+    ('local', 0)  call [esp+d] or [ebp+d]: a function pointer in a local
+    ('reg', 0)    call reg: a function pointer already in a register"""
+    __slots__ = ()
+
+    def __str__(self):
+        if self.kind == 'slot':
+            return f'[slot {self.value:+#x}]'
+        if self.kind in ('global', 'table'):
+            return f'[{self.kind} {self.value:#x}]'
+        return f'[{self.kind}]'
+
+
+def indirect(i):
+    """The Indirect target of an indirect call instruction."""
+    m = _mem(i)
+    if not m:
+        return Indirect('reg', 0)
+    base, index, scale, disp, _ = m[0]
+    disp &= 0xFFFFFFFF
+    if base in ('esp', 'ebp'):
+        return Indirect('local', 0)
+    if index:
+        return Indirect('table', disp)
+    if base:
+        return Indirect('slot', disp)
+    return Indirect('global', disp)
+
+
 def calls(ins):
-    """[(index, target)] of direct calls (target None for an indirect call, UNRESOLVED for a call to the
-    next instruction: ours, when the object's relocation names a symbol with no address)."""
+    """[(index, target)] of calls: the address of a direct call, UNRESOLVED for a call to the next
+    instruction (ours, when the object's relocation names a symbol with no address), an Indirect for
+    an indirect call (vtable slots and pointer globals counted apart)."""
     out = []
     for k, i in enumerate(ins):
         if i.mnemonic == 'call':
             t = direct_target(i)
-            out.append((k, UNRESOLVED if t is not None and t == i.address + i.size else t))
+            out.append((k, call_target(i)))
     return out
 
 
-def call_set(x, y, ops, window=8):
+def call_target(i):
+    """What calls() keys a call instruction on."""
+    t = direct_target(i)
+    if t is None:
+        return indirect(i)
+    return UNRESOLVED if t == i.address + i.size else t
+
+
+def call_set(x, y, ops, window=8, is_code=None):
     """Call targets of retail (x) against ours (y): {target: dict(retail=n, ours=n, blame=differing
     retail instructions within `window` before and after any of retail's calls of it, each counted once,
     setup='order' when the arguments of a paired call are the same values pushed in another order,
     'schedule' when the instructions setting it up are retail's in another order but the arguments go
-    in the same order, 'differs' otherwise)}."""
+    in the same order, 'differs' otherwise)}. is_code(address): when given, a direct call whose target
+    fails it is skipped: bytes of a switch table after the code that decode as a call."""
     differing = differing_retail(ops)
     pair = {}
     for op, i1, i2, j1, j2 in ops:
@@ -452,12 +495,15 @@ def call_set(x, y, ops, window=8):
                 pair[i1 + d] = j1 + d
     out = collections.defaultdict(lambda: dict(retail=0, ours=0, blame=0, setup=''))
     near = collections.defaultdict(set)
-    for k, t in calls(x):
+    def real(side):
+        return [(k, t) for k, t in calls(side) if is_code is None or not isinstance(t, int) or is_code(t)]
+
+    for k, t in real(x):
         e = out[t]
         e['retail'] += 1
         near[t].update(n for n in range(max(0, k - window), min(len(x), k + window + 1)) if n in differing)
         j = pair.get(k)
-        if j is not None and direct_target(y[j]) == t:
+        if j is not None and y[j].mnemonic == 'call' and call_target(y[j]) == t:
             a = _setup(x, k)
             b = _setup(y, j)
             if a == b:
@@ -472,7 +518,7 @@ def call_set(x, y, ops, window=8):
                 e['setup'] = setup
     for t, ks in near.items():
         out[t]['blame'] = len(ks)
-    for k, t in calls(y):
+    for k, t in real(y):
         out[t]['ours'] += 1
     return dict(out)
 
