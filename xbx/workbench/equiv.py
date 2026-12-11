@@ -1438,10 +1438,22 @@ class Runner:
         for s1, v in self.values(st[1], s):
             starts = [n for n, x in enumerate(items) if x[0] in ('case', 'default')]
             has_default = any(x[0] == 'default' for x in items)
+            cv = canon(v)
+            # a selector known to be a number (a counter of an unrolled loop) enters one case only: without
+            # this every pass forked into every case, 2^passes paths (0x3AED0 ran out of memory, round 58)
+            known = cv[0] == 'num' and all(L == 'default' or L[0] == 'num' for L in labels)
+            hit = known and any(L != 'default' and L[1] == cv[1] for L in labels)
             for n in starts:
                 lab = items[n]
+                if known:
+                    if lab[0] == 'case' and canon(self.value(lab[1], s1))[1] != cv[1]:
+                        continue
+                    if lab[0] != 'case' and hit:
+                        continue
                 t = s1.copy()
-                if lab[0] == 'case':
+                if known:
+                    pass
+                elif lab[0] == 'case':
                     t.conds.append((canon(('bin', '==', v, self.value(lab[1], s1))), True))
                 else:
                     for L in labels:
@@ -1452,11 +1464,13 @@ class Runner:
                     if r.flow == 'break':
                         r.flow = None
                     out.append(r)
-            if not has_default:
+            if not has_default and not hit:
                 f = s1.copy()
-                for L in labels:
-                    f.conds.append((canon(('bin', '==', v, L)), False))
+                if not known:
+                    for L in labels:
+                        f.conds.append((canon(('bin', '==', v, L)), False))
                 out.append(f)
+        self._count(len(out))
         # a case reached by falling into it adds its condition only on the direct path: the same text
         # in two orders gives the same paths either way
         return out

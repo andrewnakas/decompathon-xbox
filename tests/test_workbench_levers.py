@@ -518,3 +518,29 @@ def test_equiv_keeps_few_summaries_and_the_start_stays_cached():
     hits = equiv._summary.cache_info().hits
     equiv.equivalent(start, start.replace('f();', 'f(); ;'))
     assert equiv._summary.cache_info().hits > hits
+
+
+def test_equiv_enters_one_case_of_a_switch_on_a_known_counter():
+    # 0x3AED0 (round 58): a switch on the counter of an unrolled loop forked into every case on every pass
+    loop = '''for (unsigned int j = 0; j < 4; j++) {
+    for (unsigned int k = 0; k < 5; k++) {
+        switch (j) {
+        case 1:
+            p[i + 1][k] = 5 - k;
+            break;
+        default:
+            p[i + j][k] = 0x30570 + k * 0xe10;
+            break;
+        }
+    }
+}'''
+    assert len(equiv.summary_uncached(loop)) == 1
+    unrolled = loop.replace('switch (j) {', 'switch (j) {\n        case 3:\n            p[i + 3][k] = 0x30570 + k * 0xe10;\n            break;')
+    assert equiv.equivalent(loop, unrolled)[0] is True          # case 3 does what default did
+    wrong = loop.replace('5 - k', '6 - k')
+    assert equiv.equivalent(loop, wrong)[0] is False
+    fall = loop.replace('            p[i + 1][k] = 5 - k;\n            break;', '            p[i + 1][k] = 5 - k;')
+    assert equiv.equivalent(loop, fall)[0] is False             # case 1 now falls into default
+    # a selector that is not known still forks
+    open_ = 'switch (x) {\ncase 1:\n    f();\n    break;\ndefault:\n    g();\n    break;\n}'
+    assert len(equiv.summary_uncached(open_)) == 2
