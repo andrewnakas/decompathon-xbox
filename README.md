@@ -34,6 +34,7 @@ copy of the compiler.
 | `xbx gate NAME` | The merge gates: `toolcheck`, `scan`, `split`, `match`, `build` |
 | `xbx report` | Progress as objdiff's `report.json`, for [bytematch.dev](https://bytematch.dev) and other trackers; needs no game file |
 | `xbx score`, `diff`, `try`, `triage`, `history`, `exemplars`, `idiom`, `search` | The matching workbench: see [docs/WORKBENCH.md](docs/WORKBENCH.md) |
+| `xbx callsites`, `calls`, `frame`, `blocks` | Retail's evidence outside a function's body: a callee's parameters from every retail call, callees inlined on one side only, stack cells in another order, globals that are one struct: see [docs/WORKBENCH.md](docs/WORKBENCH.md#strategies-outside-the-body) |
 
 ## How a match is proven
 

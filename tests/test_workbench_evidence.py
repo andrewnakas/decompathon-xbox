@@ -1,0 +1,162 @@
+"""Retail's evidence outside the body (xbx/workbench/evidence.py), on hand-assembled byte strings.
+No game file, no compiler."""
+import struct
+
+from xbx.workbench import asm, evidence, metrics
+
+FLOOR = 0x10000
+BASE = 0x11000
+
+
+def call(at, target):
+    return b'\xe8' + struct.pack('<i', target - (at + 5))
+
+
+def code(*parts, base=BASE):
+    """Concatenates byte strings; a (callable, arg) part is called with its own address."""
+    out = b''
+    for p in parts:
+        out += p(base + len(out)) if callable(p) else p
+    return out
+
+
+# ------------------------------------------------------------------ the stack pointer
+
+def test_track_esp_follows_pushes_frames_and_stdcall_pops():
+    target = 0x12000
+    data = code(bytes.fromhex('83ec08'),                 # sub esp, 8
+                bytes.fromhex('89442404'),               # mov [esp+4], eax        -> cell -4
+                bytes.fromhex('6a01'),                   # push 1
+                bytes.fromhex('50'),                     # push eax
+                lambda at: call(at, target),             # call (pops 8)
+                bytes.fromhex('8b442404'),               # mov eax, [esp+4]        -> cell -4 again
+                bytes.fromhex('83c408'),                 # add esp, 8
+                bytes.fromhex('c3'))
+    ins = evidence.raw(data, BASE)
+    st = evidence.track_esp(ins, lambda t: 8 if t == target else None)
+    c = evidence.cells(ins, st)
+    got = [v[0][0] for v in c.values()]
+    assert got == [-4, -4]
+
+
+def test_track_esp_cdecl_cleanup_and_unknown_callee():
+    data = code(bytes.fromhex('51'),                     # push ecx (room for a local)
+                bytes.fromhex('6a02'),                   # push 2
+                lambda at: call(at, 0x12000),            # call, unknown callee ...
+                bytes.fromhex('83c404'),                 # ... add esp, 4: the caller cleans up
+                bytes.fromhex('890424'),                 # mov [esp], eax          -> cell -4
+                bytes.fromhex('59c3'))
+    ins = evidence.raw(data, BASE)
+    c = evidence.cells(ins, evidence.track_esp(ins))
+    assert [v[0][0] for v in c.values()] == [-4]
+
+
+def test_ebp_frame_cells():
+    data = bytes.fromhex('55' '8bec' '83ec08' '8b45fc' '8b4508' '8be5' '5d' 'c3')
+    # push ebp; mov ebp, esp; sub esp, 8; mov eax, [ebp-4]; mov eax, [ebp+8]; mov esp, ebp; pop ebp; ret
+    ins = evidence.raw(data, BASE)
+    c = evidence.cells(ins, evidence.track_esp(ins))
+    assert [v[0][0] for v in c.values()] == [-8, 4]           # first local below the saved ebp; first argument
+
+
+def test_pops_reads_the_first_ret():
+    assert evidence.pops(bytes.fromhex('c20800'), BASE) == 8
+    assert evidence.pops(bytes.fromhex('c3'), BASE) == 0
+    assert evidence.pops(bytes.fromhex('90'), BASE) is None
+
+
+# ------------------------------------------------------------------ call sites
+
+def test_call_args_describe_each_argument_in_order():
+    target = 0x12000
+    data = code(bytes.fromhex('56'),                     # push esi (prologue)
+                bytes.fromhex('83ec10'),                 # sub esp, 0x10 (prologue)
+                bytes.fromhex('8d442404'),               # lea eax, [esp+4]
+                bytes.fromhex('50'),                     # push eax                 arg 3: a local's address
+                bytes.fromhex('0fb64e04'),               # movzx ecx, byte [esi+4]
+                bytes.fromhex('51'),                     # push ecx                 arg 2: unsigned byte
+                bytes.fromhex('6a10'),                   # push 0x10                arg 1: constant 16
+                bytes.fromhex('b900000200'),             # mov ecx, 0x20000         this = a global object
+                lambda at: call(at, target),
+                bytes.fromhex('5ec3'))
+    ins = evidence.raw(data, BASE)
+    at = next(i.address for i in ins if i.mnemonic == 'call')
+    args, regs, cleans = evidence.call_args(ins, at, FLOOR, lambda v: v >= 0x20000)
+    assert args[0] == 'constant 16'
+    assert 'unsigned byte' in args[1]
+    assert args[2] == 'address of a local'
+    assert len(args) == 3                                       # the prologue's push esi is not an argument
+    assert regs['ecx'] == 'address 0x20000'
+    assert cleans == 0
+
+
+def test_call_args_float_argument_and_summary():
+    target = 0x12000
+    one = code(bytes.fromhex('51'),                      # push ecx
+               bytes.fromhex('d91c24'),                  # fstp dword [esp]
+               lambda at: call(at, target), bytes.fromhex('c3'))
+    sites = evidence.call_sites({BASE: (one, BASE), BASE + 0x100: (code(bytes.fromhex('51d91c24'),
+                                 lambda at: call(at, target), bytes.fromhex('c3'), base=BASE + 0x100), BASE + 0x100)},
+                                target, FLOOR)
+    assert [s[2] for s in sites] == [['float'], ['float']]
+    slots, regs, lines = evidence.summarise_sites(sites, 4)
+    assert any('argument 1 is a float at every site' in l for l in lines)
+    assert any('pops 4 bytes' in l for l in lines)
+
+
+# ------------------------------------------------------------------ call sets
+
+def _aligned(x_bytes, y_bytes):
+    x, y = asm.decode(x_bytes, BASE, floor=FLOOR), asm.decode(y_bytes, BASE, floor=FLOOR)
+    return evidence.raw(x_bytes, BASE), evidence.raw(y_bytes, BASE), metrics.aligned(x, y)
+
+
+def test_call_set_finds_a_callee_inlined_on_one_side():
+    a, b = 0x12000, 0x13000
+    retail = code(lambda at: call(at, a), lambda at: call(at, b), bytes.fromhex('c3'))
+    ours = code(lambda at: call(at, a), bytes.fromhex('8b4104'), bytes.fromhex('c3'))   # b's body expanded
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    assert s[a]['retail'] == 1 and s[a]['ours'] == 1
+    assert s[b]['retail'] == 1 and s[b]['ours'] == 0
+
+
+def test_call_set_flags_argument_setup_in_another_order():
+    a = 0x12000
+    retail = code(bytes.fromhex('6a01' '6a02'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('6a02' '6a01'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    assert s[a]['setup'] == 'order'
+    assert s[a]['blame'] >= 1
+
+
+# ------------------------------------------------------------------ frames
+
+def test_frame_cells_report_two_locals_exchanged():
+    # retail: A at [esp+4] (-4 from entry after sub esp, 8), B at [esp] (-8); ours the other way round
+    retail = bytes.fromhex('83ec08' '89442404' '891c24' '8b442404' '83c408' 'c3')
+    ours = bytes.fromhex('83ec08' '890424' '895c2404' '8b0424' '83c408' 'c3')
+    rx, ry, ops = _aligned(retail, ours)
+    # the stores are different text, so pair them as a replace of equal length
+    f = evidence.frame_cells(rx, ry, ops)
+    pairs = {p: q for p, q, *_ in f['pairs']}
+    assert pairs == {-4: -8, -8: -4}
+    assert f['swaps'] == [(-8, -4)]
+
+
+# ------------------------------------------------------------------ global blocks
+
+def test_global_blocks_and_absolute_globals():
+    is_data = lambda v: 0x20000 <= v < 0x30000
+    retail = bytes.fromhex('b900000200' '8b4108' '894110' 'c3')    # mov ecx, 0x20000; mov eax, [ecx+8]; mov [ecx+0x10], eax
+    ours = bytes.fromhex('a108000200' 'a310000200' 'c3')           # mov eax, [0x20008]; mov [0x20010], eax
+    assert evidence.global_blocks(evidence.raw(retail, BASE), is_data) == {0x20000: [8, 0x10]}
+    assert evidence.global_blocks(evidence.raw(ours, BASE), is_data) == {}
+    assert evidence.absolute_globals(evidence.raw(ours, BASE), is_data) == {0x20008: 1, 0x20010: 1}
+
+
+def test_global_block_ends_when_the_register_is_written():
+    is_data = lambda v: v >= 0x20000
+    data = bytes.fromhex('b900000200' '8b4908' '8b4110' 'c3')      # mov ecx, g; mov ecx, [ecx+8]; mov eax, [ecx+0x10]
+    assert evidence.global_blocks(evidence.raw(data, BASE), is_data) == {0x20000: [8]}
