@@ -552,9 +552,17 @@ def alias_class(place):
     return ('any',)
 
 
+# Whether a call may change memory the function reads afterwards. False: a read of memory may move across
+# a call (a declaration moved below a call, an argument hoisted above one); stores and calls still keep
+# their order, and a read still moves only within the stores of its own alias class. True: also refuse
+# reads moved across calls (sound when a callee writes what its caller reads, and refuses many rewrites
+# that come with matches: declarations moved, temporaries inlined).
+CALLS_WRITE = False
+
+
 def tag(place, s):
     c = alias_class(place)
-    return (s.version.get('calls', 0), s.version.get(c, 0), s.version.get(('any',), 0) if c != ('any',) else 0)
+    return (s.version.get('calls', 0) if CALLS_WRITE else 0, s.version.get(c, 0), s.version.get(('any',), 0) if c != ('any',) else 0)
 
 
 def bump(s):
@@ -671,7 +679,7 @@ class Runner:
         if k == 'id':
             if e[1] in self.locals:
                 return [(s, self.read(('local', e[1]), s))]
-            return [(s, ('read', ('id', e[1]), tag(('id', e[1]), s)))]
+            return [(s, self.read(('mem', ('id', e[1])), s))]      # a member or global: a pending store first
         if k in ('mem', 'idx') or k == 'un' and e[1] == '*':
             out = []
             for s2, _ in self._eval_parts(e, s):

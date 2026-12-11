@@ -346,3 +346,17 @@ def test_equiv_reads_a_32_bit_cast_of_bit_operations_as_the_same_value():
     cast = "\n    int value = (alpha << 24) | color;\n    f(1, (unsigned int)value);\n"
     assert equiv.equivalent(start, cast)[0] is True
     assert equiv.equivalent("\n    f(1, x);\n", "\n    f(1, (unsigned int)x);\n")[0] is False
+
+
+def test_equiv_reads_a_member_back_from_its_pending_store():
+    start = "\n    if (d < 5) {\n        yaw = r + n + 0x71c;\n    }\n    f(yaw);\n"
+    split = "\n    if (d < 5) {\n        yaw = r + n;\n        yaw += 0x71c;\n    }\n    f(yaw);\n"
+    assert equiv.equivalent(start, split)[0] is True
+
+
+def test_equiv_lets_a_read_move_across_a_call_but_not_a_store():
+    start = "\n    int v = this->a;\n    g();\n    f(v);\n"
+    moved = "\n    g();\n    int v = this->a;\n    f(v);\n"
+    assert equiv.equivalent(start, moved)[0] is True
+    store = "\n    this->a = 1;\n    g();\n"
+    assert equiv.equivalent(store, "\n    g();\n    this->a = 1;\n")[0] is False
