@@ -795,3 +795,32 @@ are kept, and switch tables are listed as data:
 `objdump -d` on the same object restarts decoding at every `$L` label the
 compiler leaves in the symbol table, inside instructions too, so its listing
 of these objects is mostly `.byte` and wrong instructions.
+
+## Switch case order: cases
+
+`xbx cases ADDR [FILE]` or `xbx cases UNIT.cpp` compiles the unit and compares
+the order of its switch case bodies with retail's. The compiler lays out case
+bodies in source order, so where retail's jump table sends case 0x50 to a body
+that comes before case 0x30's, the source has `case 0x50` first. Every table
+jump (through a byte map too) is read case by case on both sides; each
+distinct target is a body, named by the cases it serves; the bodies are put
+in address order and the fewest that explain the difference are listed:
+
+    $ xbx cases 0014DB70 draft.cpp
+    cases 0014DB70 draft.cpp: 2 switch(es) in retail, 2 in ours; order differs
+      switch 1 at +0x26 / +0x35 (retail / ours), 7 / 7 case(s)
+      switch 2 at +0x198 / +0x131 (retail / ours), 113 / 113 case(s)
+      placed differently: 2:0x11..0x7f (105), 2:0x30, 2:0x40, 2:0x10
+      retail bodies: 1:0x1 ... 2:0x11..0x7f (105) 2:0x20 2:0x50 2:0x60 2:0x70 2:0x80 2:0x30 2:0x40 2:0x10
+      ours bodies:   1:0x1 ... 2:0x10 2:0x20 2:0x30 2:0x40 2:0x50 2:0x60 2:0x70 2:0x80 2:0x11..0x7f (105)
+
+`2:0x30` is case 0x30 of the second switch; `0x11..0x7f (105)` is one body
+that 105 cases share (here the default). A body serving a set of cases that
+only one side has a body for is listed as `bodies retail only` / `ours only`:
+a whole run of those shifted by one is a wrong set of case labels
+(func_00129180 had its phase switch one label off), two cases sharing a body
+on one side only are merged on that side (identical bodies under separate
+labels are merged by the compiler; grouped labels give a range compare
+instead). Case values are the table index plus the bias the code subtracts
+before the jump. Switches compiled to compare sequences have no table and are
+not listed. Exit status 1 when the order differs.

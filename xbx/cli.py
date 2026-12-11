@@ -35,6 +35,7 @@ COMMANDS = {
     'search-all': ('xbx.workbench.cli', 'workbench: search every function of a list, ranked summary'),
     'bisim':      ('xbx.workbench.bisim', 'workbench: walk retail and ours path by path; flag what differs in meaning'),
     'objdis':     ('xbx.workbench.objdis', 'workbench: list the functions of a compiled scratch source or object'),
+    'cases':      ('xbx.workbench.cases', "workbench: switch case bodies in retail's order against ours"),
     'mine':       ('xbx.workbench.mine', 'workbench: rank the source changes that unlocked matches in ledgers'),
 }
 WORKBENCH = {name for name, (module, _) in COMMANDS.items() if module == 'xbx.workbench.cli'}
