@@ -9,14 +9,20 @@
     xbx idiom ADDR [FILE]            each retail-only instruction looked up in matched code of the same owner
     xbx search ADDR                  structural beam search over the source mutators (workbench/search.py)
 
+Retail's evidence outside the body (workbench/evidence.py; docs/WORKBENCH.md, "Strategies outside the body"):
+    xbx callsites ADDR               how every retail caller sets up this function's arguments
+    xbx calls ADDR [FILE]            call targets retail against ours, and the differences around each call
+    xbx frame ADDR [FILE]            stack cells retail against ours: locals the frame packer ordered differently
+    xbx blocks ADDR [FILE]           globals one side reaches through a base register (a struct in the source)
+
 A variant is the full text of a unit file. Nothing in the tree is ever edited:
 variants are compiled from <XBX_OUT>/<addr>/ and recorded in <XBX_OUT>/xbx.db.
 """
-import argparse, os, re, sys
+import argparse, collections, os, re, sys
 
 from .. import project as project_module
 from ..toolchain import ToolError
-from . import classify, corpus, ledger, metrics, scorer
+from . import classify, corpus, evidence, ledger, metrics, scorer
 
 SEPARATOR = re.compile(r'^={5,}[ \t]*\n?', re.M)
 
@@ -241,6 +247,257 @@ def cmd_idiom(a):
             print(f'    {addr:08X} {show(units[addr])} ({n} insns, {-sc} shared): {ctx}')
 
 
+# ------------------------------------------------------------------ retail's evidence outside the body
+
+def _in_image(project):
+    return lambda v: project.image.section_at(v) is not None
+
+
+def _is_data(project):
+    def is_data(v):
+        s = project.image.section_at(v)
+        return s is not None and s.name not in project.code_sections
+    return is_data
+
+
+def _pops(project):
+    """callee address -> bytes it pops on return, from retail (None when it is not a function start)."""
+    cache = {}
+
+    def pops(t):
+        if t not in cache:
+            row = project.rows.get(t)
+            cache[t] = evidence.pops(project.retail(t), t) if row and row.get('kind', 'func') == 'func' else None
+        return cache[t]
+    return pops
+
+
+def linked_ours(verdict):
+    """Our function's bytes as the linker would place them at retail's address: every relocation field
+    holds the address its symbol resolved to (the field is left as it is when nothing resolves it), and
+    trailing padding is dropped. Decoding these gives our call targets and global addresses."""
+    from .. import coff, units
+    from . import asm
+    size = len(asm.strip_pad(asm.apply_mask(verdict.ours, verdict.mask)))
+    data = bytearray(verdict.ours)
+    obj = verdict.obj
+    block = next((b for b in obj.functions() if b.name == verdict.primary), None) if obj else None
+    if block is None:
+        return bytes(data[:size])
+    for r in block.relocations:
+        k = r.offset - block.start
+        if k + 4 > len(data) or r.type not in (coff.REL_DIR32, coff.REL_REL32):
+            continue
+        sym = obj.symbol(r.symbol)
+        addend = int.from_bytes(data[k:k + 4], 'little', signed=True)
+        target = None
+        if sym.section > 0:
+            section_symbol = obj._is_section_symbol(sym)
+            offset = sym.value + (addend if section_symbol else 0)
+            b = obj.block_at(sym.section, offset)
+            if b is not None and b.key in verdict.placement:
+                target = verdict.placement[b.key] + offset - b.start + (0 if section_symbol else addend)
+        else:
+            known = verdict.links.get(sym.name) or verdict.assumed.get(sym.name)
+            hit = units.placeholder(sym.name)
+            known = known if known is not None else (hit[1] if hit else None)
+            if known is not None:
+                target = known + addend
+        if target is None:
+            continue
+        if r.type == coff.REL_REL32:
+            target -= verdict.addr + k + 4
+        data[k:k + 4] = (target & 0xFFFFFFFF).to_bytes(4, 'little')
+    return bytes(data[:size])
+
+
+def _sides(addr, path):
+    """(verdict, vector, retail raw, ours raw, opcodes) of a unit, or exits with why it has no code."""
+    from . import asm
+    project = scorer.session()[0]
+    row = project.rows[addr]
+    verdict, v = scorer.examine(addr, scorer.read(path), origin='file', note=os.path.basename(path))
+    if 'error' in v:
+        sys.exit('\n'.join([f'{addr:08X} {show(path)}  {fmt(v)}'] + why(v, '  ')))
+    theirs = metrics.retail_bytes(verdict, row['_size'])
+    floor = project.image.base
+    x, y = asm.decode(theirs, addr, floor=floor), asm.ours(verdict.ours, verdict.mask, floor)
+    rx = evidence.raw(theirs, addr)
+    # ours: decoded from the masked bytes, as the aligned listing is (a switch table after the code decodes
+    # differently once its fields are filled in), with each instruction taken from the linked bytes where
+    # those decode to an instruction of the same size at the same place
+    linked = {i.address: i for i in evidence.raw(linked_ours(verdict), addr)}
+    ry = [linked[i.address] if i.address in linked and linked[i.address].size == i.size else i
+          for i in evidence.raw(asm.strip_pad(asm.apply_mask(verdict.ours, verdict.mask)), addr)]
+    if len(rx) != len(x) or len(ry) != len(y):
+        sys.exit(f'error: {addr:08X}: the two decodings of a listing disagree; this is a bug in xbx')
+    print(f'{addr:08X} {show(path)} size {row["_size"]}  {fmt(v)}')
+    return verdict, v, rx, ry, metrics.aligned(x, y)
+
+
+def _name(project, a):
+    if a is None:
+        return '(indirect)'
+    row = project.rows.get(a)
+    if row is not None:
+        return f'func_{a:08X}'
+    s = project.image.section_at(a)
+    if s is not None and s.name not in project.code_sections:
+        return f'data_{a:08X}'
+    return f'{a:#x}'
+
+
+def _declaration(project, addr):
+    """The first declaration of func_ADDR found in the tree's units, or ''."""
+    want = re.compile(r'^[^/\n]*\bfunc_%08X\s*\([^;{]*\)\s*;' % addr, re.M | re.I)
+    for tier in ('matched', 'nonmatching'):
+        for _, path in project.units(tier):
+            text = scorer.read(path)
+            if f'{addr:08X}'.lower() in text.lower():
+                m = want.search(text)
+                if m:
+                    return f'{m.group(0).strip()}   ({show(path)})'
+    return ''
+
+
+def cmd_callsites(a):
+    project = scorer.session()[0]
+    callee = known(a.addr)
+    want = f'{callee:08x}'
+    callers = {c: (project.retail(c), c) for c, r in project.rows.items() if want in r.get('calls', '').split()}
+    if not callers:
+        sys.exit(f'{callee:08X}: no direct caller in the function table (called through a pointer or a vtable)')
+    floor = project.image.base
+    sites = evidence.call_sites(callers, callee, floor, _in_image(project))
+    pops = _pops(project)(callee)
+    decl = _declaration(project, callee)
+    conv = project.rows[callee].get('conv', '')
+    print(f'{callee:08X}: {len(sites)} call site(s) in {len(callers)} function(s); returns with '
+          + (f'ret {pops:#x}' if pops else 'ret') + (f'; register arguments at entry: {conv}' if conv else ''))
+    if decl:
+        print(f'  declared: {decl}')
+    slots, regs, lines = evidence.summarise_sites(sites, pops)
+    for line in lines:
+        print('  ' + line)
+    for n in sorted(slots):
+        print(f'  arg {n + 1}: ' + ', '.join(f'{k} x{c}' for k, c in slots[n].most_common()))
+    for r in sorted(regs):
+        print(f'  {r}: ' + ', '.join(f'{k} x{c}' for k, c in regs[r].most_common()))
+    print('sites (arguments first to last; registers set since the previous call):')
+    for caller, at, args, r, cleans in sites[:a.top]:
+        unit = scorer.tree_unit(caller)
+        mark = 'matched' if unit and project.relative(unit).startswith(project.relative(project.matched_dir)) \
+            else 'open'
+        print(f'  {caller:08X}+{at - caller:#x} ({mark}): (' + '; '.join(args) + ')'
+              + (''.join(f'  {k}={d}' for k, d in sorted(r.items()) if k in ('ecx', 'edx')))
+              + (f'  caller pops {cleans:#x}' if cleans else ''))
+    if len(sites) > a.top:
+        print(f'  ... {len(sites) - a.top} more (--top)')
+    print('Read the order of the arguments off the matched callers: a matched caller shows how the source wrote '
+          'the call. When the prototype changes, change the definition and every call site the same way.')
+
+
+def cmd_calls(a):
+    project = scorer.session()[0]
+    verdict, v, rx, ry, ops = _sides(a.addr, source(a))
+    found = evidence.call_set(rx, ry, ops, a.window)
+    if not found:
+        print('no calls on either side')
+        return
+    rank = sorted(found.items(), key=lambda kv: (-(kv[1]['retail'] != kv[1]['ours']), -kv[1]['blame'],
+                                                  kv[0] or 0))
+    print(f'{"target":<16} retail ours  differing-around  setup')
+    for t, e in rank:
+        print(f'{_name(project, t):<16} {e["retail"]:>6} {e["ours"]:>4}  {e["blame"]:>16}  {e["setup"]}')
+    print()
+    for t, e in rank:
+        n = _name(project, t)
+        if t is None:
+            if e['setup'] == 'order':
+                print('- an indirect call (a virtual or a function pointer) is set up with retail\'s instructions in '
+                      'another order: the argument order of that call, or of the expression that fetches its target.')
+            continue
+        if e['retail'] and not e['ours']:
+            print(f'- {n}: retail calls it {e["retail"]}x, ours never: our compile expanded it inline (its body '
+                  'is visible here: defined in this unit, or `inline` in a header), or the call is missing. '
+                  'Make the compiler see only its declaration.')
+        elif e['ours'] and not e['retail']:
+            print(f'- {n}: ours calls it {e["ours"]}x, retail never: retail expanded it here. Write it as an '
+                  'inline helper the compiler can see (and check that retail\'s code at that point is its body), '
+                  'or spell its body out in place.')
+        elif e['retail'] != e['ours']:
+            print(f'- {n}: called {e["retail"]}x by retail and {e["ours"]}x by ours: one call site is inlined on one '
+                  'side, or a branch is duplicated or merged.')
+        if e['setup'] == 'order':
+            print(f'- {n}: the instructions setting up a call are retail\'s, in another order: the argument order '
+                  f'of the call (see `xbx callsites {t:08X}`) or of an expression inside it.')
+    top = [(t, e) for t, e in rank if t is not None and e['retail'] and e['ours'] and e['blame']]
+    if top:
+        t, e = max(top, key=lambda kv: kv[1]['blame'])
+        print(f'- most differing instructions around the calls of {_name(project, t)} ({e["blame"]}): when the body '
+              f'around them already reads right, the callee\'s prototype is the suspect: `xbx callsites {t:08X}`.')
+
+
+def cmd_frame(a):
+    verdict, v, rx, ry, ops = _sides(a.addr, source(a))
+    project = scorer.session()[0]
+    pops = _pops(project)
+    f = evidence.frame_cells(rx, ry, ops, pops, pops)
+    from . import asm
+    print(f'frame: retail sub esp {asm.frame(asm.decode(bytes(verdict.retail), a.addr, floor=project.image.base)):#x}'
+          f', ours {asm.frame(asm.ours(verdict.ours, verdict.mask, project.image.base)):#x}; '
+          f'most locals sit at ours = retail {f["shift"]:+#x}')
+    print(f'{"retail":>9} {"ours":>9}  size   refs r/o  votes')
+    for p, q, size, nr, no, votes in f['pairs']:
+        flag = '' if (q - p == f['shift'] or p >= 0) else '  MOVED'
+        if p >= 0 and q != p:
+            flag = '  ARGUMENT CELL DIFFERS'
+        print(f'{evidence.cell_name(p):>9} {evidence.cell_name(q):>9}  {size:>4}  {nr:>3}/{no:<3}  {votes:>4}{flag}')
+    if f['retail_only']:
+        print('only retail uses: ' + ' '.join(evidence.cell_name(c) for c in f['retail_only']))
+    if f['ours_only']:
+        print('only ours uses:   ' + ' '.join(evidence.cell_name(c) for c in f['ours_only']))
+    for p, p2 in f['swaps']:
+        print(f'- retail {evidence.cell_name(p)} and {evidence.cell_name(p2)} are exchanged in ours.')
+    if any(q - p != f['shift'] for p, q, *_ in f['pairs'] if p < 0) or f['retail_only'] or f['ours_only']:
+        print('How MSVC 7.1 was seen to lay out a frame (check it on your compiler): locals are packed in order of '
+              'size (smaller first), then use count (more uses first), then declaration order; a local whose '
+              'lifetime does not overlap an earlier one reuses its slot (a block scope makes that possible); '
+              'past about 0x80 bytes of locals the slots are sorted by uses per byte. So to move a local: give '
+              'it more or fewer uses (a value read twice against held in a local), narrow or widen its scope, '
+              'change its type size, or merge two locals that hold the same thing.')
+
+
+def cmd_blocks(a):
+    verdict, v, rx, ry, ops = _sides(a.addr, source(a))
+    project = scorer.session()[0]
+    is_data = _is_data(project)
+    bx, by = evidence.global_blocks(rx, is_data), evidence.global_blocks(ry, is_data)
+    gx, gy = evidence.absolute_globals(rx, is_data), evidence.absolute_globals(ry, is_data)
+    if not bx and not by:
+        print('neither side reaches a global through a base register')
+    for side, blocks, other_abs, other_blocks in (('retail', bx, gy, by), ('ours', by, gx, bx)):
+        for base, disps in sorted(blocks.items()):
+            end = base + max(disps) + 4
+            direct = sorted(g for g in other_abs if base <= g < end)
+            print(f'{side}: base {_name(project, base)} in a register, fields +' + ' +'.join(f'{d:#x}' for d in disps)
+                  + (f'; the other side names {len(direct)} of these addresses directly' if direct else ''))
+            if side == 'retail' and base not in other_blocks:
+                print(f'- retail treats {base:#x}..{end:#x} as one object: declare one struct (or array) global '
+                      f'covering the whole block at data_{base:08X} and reach the fields through it, in place of '
+                      'separate globals; if the project already declares them separately, fold them all.')
+            if side == 'ours' and base not in other_blocks:
+                print(f'- ours reaches {base:#x}.. through a register where retail names each address: retail '
+                      'read these as separate globals (or through a constant address the compiler folded).')
+    near = collections.Counter()
+    for g in sorted(set(gx) | set(gy)):
+        near[g & ~0xFF] += 1
+    groups = [k for k, n in near.items() if n >= 3]
+    if groups:
+        print('globals retail or ours name directly, grouped by 0x100: ' + ', '.join(
+            f'{k:#x} ({near[k]})' for k in sorted(groups)))
+
+
 def cmd_search(a):
     from . import search
     only = set(a.only.split(',')) if a.only else None
@@ -277,6 +534,15 @@ def parser():
     q.add_argument('items', nargs='*', metavar='ADDR|FILE', help='addresses or unit files (default: the non-matching tier)')
     q.add_argument('--owner', help='owner prefix of the units to triage (e.g. game)')
     q.add_argument('--limit', type=int, default=0, help='only the first N units')
+    q = sub.add_parser('callsites')
+    q.add_argument('addr', type=address, metavar='ADDR')
+    q.add_argument('--top', type=int, default=30, help='call sites listed (default 30)')
+    for name in ('calls', 'frame', 'blocks'):
+        q = sub.add_parser(name)
+        q.add_argument('addr', type=address, metavar='ADDR')
+        q.add_argument('file', nargs='?', metavar='FILE', help='a variant file (default: the unit in the tree)')
+        if name == 'calls':
+            q.add_argument('--window', type=int, default=8, help='instructions counted before and after a call')
     q = sub.add_parser('search')
     q.add_argument('addr', type=address, metavar='ADDR')
     q.add_argument('--start', metavar='FILE', help='the unit to start from (default: the unit in the tree)')

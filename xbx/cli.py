@@ -28,6 +28,10 @@ COMMANDS = {
     'exemplars':  ('xbx.workbench.cli', 'workbench: matched functions that look like this one'),
     'idiom':      ('xbx.workbench.cli', 'workbench: where matched code uses a retail-only instruction'),
     'search':     ('xbx.workbench.cli', 'workbench: beam search over source mutators'),
+    'callsites':  ('xbx.workbench.cli', "evidence: how retail's callers set up a function's arguments"),
+    'calls':      ('xbx.workbench.cli', 'evidence: call targets retail against ours, and blame around calls'),
+    'frame':      ('xbx.workbench.cli', 'evidence: stack cells retail against ours'),
+    'blocks':     ('xbx.workbench.cli', 'evidence: globals reached through a base register (struct globals)'),
 }
 WORKBENCH = {name for name, (module, _) in COMMANDS.items() if module == 'xbx.workbench.cli'}
 

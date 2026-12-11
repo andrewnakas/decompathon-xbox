@@ -1,10 +1,12 @@
 # The matching workbench
 
-Eight `xbx` commands for the last part of matching a function: the unit
+Twelve `xbx` commands for the last part of matching a function: the unit
 compiles, the difference is small, and the question is which spelling makes
 the compiler emit retail's bytes. The workbench scores variants of a unit
 against retail without touching the tree, explains the difference, remembers
-every variant it has scored, and can search source rewrites on its own.
+every variant it has scored, and can search source rewrites on its own. Four
+of them (`callsites`, `calls`, `frame`, `blocks`) read retail's evidence
+outside the function's body: see [Strategies outside the body](#strategies-outside-the-body).
 
 `xbx match` and the merge gates stay the judge of what matches. The workbench
 compiles and compares through the same code (`xbx.match.check`), so `MATCH`
@@ -42,6 +44,7 @@ one variant at a time; one compile takes a second or two and little memory.
 | `xbx/workbench/corpus.py` | index of the retail code of every matched function |
 | `xbx/workbench/mutators.py`, `local_mutations.py`, `permute_lib.py` | source rewrites of a function body: the techniques below as enumerations, and random-sampled mutations |
 | `xbx/workbench/search.py` | beam search over those rewrites |
+| `xbx/workbench/evidence.py` | retail's evidence outside the body: call-site argument setup, call sets, stack cells, global blocks |
 
 ## Variants
 
@@ -100,6 +103,7 @@ ADDR is hex, with or without `0x`.
 | `idiom ADDR [FILE]` | `xbx idiom 00011070` | each instruction only retail has, looked up in matched functions of the same owner: read their source for the spelling |
 | `exemplars ADDR [FILE]` | `xbx exemplars 00011070` | matched functions whose retail code contains retail's sequence at each divergent region, and the nearest matched functions overall |
 | `search ADDR [--start F] [--time-limit S] [--beam N] [--seed K] [--only m1,m2]` | `xbx search 00011070 --time-limit 600` | beam search over the source rewrites; improvements are reduced to the hunks that matter and written to `<XBX_OUT>/<addr>/search/` |
+| `callsites ADDR [--top N]`, `calls ADDR [FILE] [--window N]`, `frame ADDR [FILE]`, `blocks ADDR [FILE]` | `xbx calls 00011070` | retail's evidence outside the body: see [Strategies outside the body](#strategies-outside-the-body) |
 
 `xbx asm ADDR` prints the retail listing with nothing masked and each address named.
 
@@ -196,6 +200,82 @@ a variable). A candidate is dropped before it is compiled when it adds
 `volatile`, `noinline`, a `#pragma`, a `goto`, a local declared twice, or a
 local that is never read. A result that adds a local read in exactly one place
 without reaching a match is written as `flag_NNNN.cpp`, not `best_NNNN.cpp`.
+
+## Strategies outside the body
+
+On the Halo 2 project these tools come from, about half of the late
+matches, the ones left after every spelling of the body had been tried,
+came from an edit **outside** the function: a callee's prototype, whether a
+callee is inlined, or how a group of globals is declared. Such an edit moves
+only a few instructions (2 to 11 in the cases measured), so it finishes a
+function whose body is already right and does little for one that is far
+off. Use these once `diff` shows a short difference that no body variant
+moves.
+
+| command | example | what it prints |
+| --- | --- | --- |
+| `callsites ADDR` | `xbx callsites 00011070` | every retail call of the function: each argument (constant, a local's address, a narrow value widened with `movzx`/`movsx`, a float stored with `fstp [esp]`, a member, a global), what `ecx` and `edx` hold, who pops the stack, a per-argument summary, and the declaration the tree uses. Matched callers are marked: read how their source writes the call |
+| `calls ADDR [FILE]` | `xbx calls 00011070` | call targets of retail and ours with their counts, the differing instructions within `--window` (default 8) instructions of each retail call, and `order` where a call's argument setup is retail's instructions in another order |
+| `frame ADDR [FILE]` | `xbx frame 00011070` | every stack cell each side touches (offsets from esp at entry: `-0x10` a local, `arg+0x4` the first argument), paired through the aligned listing, with access size and counts; `MOVED` cells and exchanged pairs |
+| `blocks ADDR [FILE]` | `xbx blocks 00011070` | globals one side reaches through a base register (`mov ecx, offset g; mov [ecx+8], eax`), against the addresses the other side names directly |
+
+They run on the same compile as `diff` (`calls`, `frame` and `blocks`) or
+on retail and the function table alone (`callsites`). Our side's call
+targets and global addresses come from the object's relocations, resolved
+as the match resolves them.
+
+### The strategies, and the command that finds each
+
+1. **A callee's parameter order, read off retail's call setup** (`calls`,
+   `callsites`). When `calls` marks a callee `order`, or the differences
+   cluster around its calls, compare `callsites` with the declaration: the
+   order of the pushes is the order of the parameters, last pushed first.
+   Change the definition and every call site together; swapping the
+   arguments at one call of a callee that does not match yet is a false
+   match (the bytes can agree while the code passes the wrong values).
+   Fixing one callee often matches several callers at once.
+2. **Narrow, float and pointer parameters** (`callsites`). `movzx`/`movsx`
+   before a push at every site is a `bool`, `char` or `short` parameter;
+   `push ecx; fstp dword ptr [esp]` is a `float`; a local's address at every
+   site is an out-parameter or a struct passed by pointer; `ecx` set at every
+   site with `ret N` is a member function (`this`).
+3. **Whether a callee is inlined** (`calls`). Retail calls it and ours does
+   not: our compile can see its body (it is defined in the unit, or `inline`
+   in a header) and expanded it; give the unit only its declaration. Ours
+   calls it and retail does not: retail expanded it; write it as an inline
+   helper the compiler can see, after checking that retail's code at that
+   point is its body. In a project built with link-time code generation the
+   same evidence decides the callee's own `inline` keyword and the flags of
+   its file; there, changing `inline` on an existing helper is usually
+   accepted only with a match.
+4. **Globals that are one struct** (`blocks`). A base register loaded with a
+   global's address and used with several displacements is a struct (or an
+   array of structs) in retail's source; separate globals cannot produce it.
+   Declare one struct covering the whole block and reach every field
+   through it. The other direction (ours uses a base register, retail names
+   each address) means retail declared them apart.
+5. **Stack layout** (`frame`). When the only difference is which cell a
+   local gets, the cause is the local's size, use count, scope or
+   declaration order, not the statement that touches it. MSVC 7.1 was seen
+   to pack locals smaller first, then by more uses, then in declaration
+   order; to reuse the slot of a local whose lifetime has ended (a block
+   scope makes the lifetimes disjoint); and, past about 0x80 bytes of
+   locals, to sort the slots by uses per byte. To move a local: change its
+   use count (a value read twice against held in a local), its scope, its
+   type's size, or merge two locals that hold the same value. Check these on
+   your compiler: they are observations, not documentation.
+6. **A note that names a blocker.** When a function's notes say it waits on
+   another function (a callee's prototype, a shared header, a file someone
+   else holds), measure it again whenever that one matches. On the Halo 2
+   project nearly half of the late matches were leads written down earlier
+   and finished once their blocker had moved.
+
+What was tried there and did not help, so you need not: `__assume(...)`,
+rewriting a value through a temporary (`t = v + k; x = t - k`), taking an
+address, `__noop` and pass-through inline helpers all leave MSVC 7.1's
+register allocation as it was (it never counts them as uses), and large
+permutation searches over already accepted spellings stop finding anything
+long before the last functions.
 
 ## The ledger
 
