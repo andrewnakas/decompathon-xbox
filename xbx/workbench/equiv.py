@@ -235,15 +235,32 @@ class Parser:
             return n
         if x[0] in '"\'':
             return ('str', x)
+        if x == '::' and re.fullmatch(r'[A-Za-z_]\w*', self.peek() or ''):     # ::operator delete(p), ::name
+            x = self.take()
         if re.fullmatch(r'[A-Za-z_]\w*', x):
             name = x
             while self.peek() == '::':
                 self.take()
                 name += '::' + self.take()
+            if name == 'operator' or name.endswith('::operator'):     # operator new(0x6c)
+                name += ' ' + self.operator_symbol()
             if name in ('__asm', '_asm', 'goto'):
                 raise Unsupported(name)
             return ('id', name)
         raise Unsupported(f'token {x!r}')
+
+    def operator_symbol(self):
+        """The rest of an operator function's name after `operator`: new, delete[], =, (), ..."""
+        op = self.take()
+        if op is None:
+            raise Unsupported('operator without a name')
+        if op in ('new', 'delete') and self.peek() == '[':
+            self.take()
+            self.take(']')
+            op += '[]'
+        elif op in ('(', '['):
+            op += self.take(')' if op == '(' else ']')
+        return op
 
     def postfix(self, a):
         while True:
@@ -266,6 +283,8 @@ class Parser:
             elif x in ('.', '->'):
                 self.take()
                 f = self.take()
+                if f == 'operator':                                 # a->operator=(b)
+                    f += ' ' + self.operator_symbol()
                 a = ('mem', a, f, x == '->')
             elif x in ('++', '--'):
                 self.take()

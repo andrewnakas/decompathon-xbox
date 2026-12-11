@@ -360,3 +360,11 @@ def test_equiv_lets_a_read_move_across_a_call_but_not_a_store():
     assert equiv.equivalent(start, moved)[0] is True
     store = "\n    this->a = 1;\n    g();\n"
     assert equiv.equivalent(store, "\n    g();\n    this->a = 1;\n")[0] is False
+
+
+def test_equiv_reads_operator_functions():
+    body = '\n    p->frame = (Frame *)operator new(0x6c);\n    p->frame->operator=(q);\n    ::operator delete[](r);\n'
+    assert equiv.equivalent(body, body)[0] is True
+    other = body.replace('0x6c', '0x70')
+    same, why = equiv.equivalent(body, other)
+    assert same is False and 'operator new' in why

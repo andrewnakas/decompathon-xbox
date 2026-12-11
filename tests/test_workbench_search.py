@@ -91,6 +91,7 @@ def bench(tmp_path, monkeypatch):
     monkeypatch.setattr(scorer, 'tree_unit', lambda addr: str(unit) if addr == ADDR else None)
     monkeypatch.setattr(scorer, 'score_text', score_text)
     monkeypatch.setattr(scorer, 'examine', examine)
+    monkeypatch.setattr(search, 'declaration_conflicts', lambda addr, text: [])
     monkeypatch.delenv('XBX_TOOL_TIMEOUT', raising=False)
     ledger.use(str(tmp_path / 'out' / 'xbx.db'))
     yield types.SimpleNamespace(project=project, compiler=compiler, target=target, start=start, scored=scored,
@@ -121,6 +122,51 @@ def test_search_reaches_a_match_two_rewrites_away_and_writes_it(bench):
     assert rows[0][3] == 1 and rows[0][8] == str(last)          # the match, with the file that holds it
     assert rows[0][1].startswith('search:')
     assert bench.compiler.timeout == search.SEARCH_TOOL_TIMEOUT   # a wedged compile may not eat the time limit
+
+
+def test_a_match_the_equivalence_check_could_not_read_is_unchecked(bench, monkeypatch):
+    real = search.equiv.summary
+    def summary(body, types=()):
+        if body == bench.start:
+            raise search.equiv.Unsupported("trailing ['new', '(', '0x6c']")
+        return real(body, types)
+    monkeypatch.setattr(search.equiv, 'summary', summary)
+    lines = []
+    s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
+                      log=lines.append)
+    best = s.run()
+    assert best.v['match'] == 1 and not s.checked
+    assert any(l.startswith('== done 00011070') and '-> best MATCH UNCHECKED in' in l for l in lines)
+    assert any(l.startswith('best_') and ': MATCH UNCHECKED (start' in l for l in lines)
+    assert any(l.strip().startswith('UNCHECKED:') for l in lines)
+    r = cli.search_result('\n'.join(lines))
+    assert r['best'] == 'MATCH UNCHECKED' and r['file'].startswith('best_')
+
+
+def test_a_match_that_declares_an_address_otherwise_is_a_conflict(bench, monkeypatch):
+    clash = '0x20c3ac is declared as ?data_0020C3AC@@3PAHA here and as ?data_0020C3AC@@3PAIA in src/funcs/x.cpp'
+    seen = []
+    monkeypatch.setattr(search, 'declaration_conflicts', lambda addr, text: seen.append(text) or [clash])
+    lines = []
+    best = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
+                         log=lines.append).run()
+    assert best.v['match'] == 1 and seen == [best.text]
+    assert any(l.startswith('== done 00011070') and '-> best MATCH CONFLICT in' in l for l in lines)
+    r = cli.search_result('\n'.join(lines))
+    assert r['best'] == 'MATCH CONFLICT' and r['conflicts'] == [clash]
+
+
+def test_search_result_reads_a_start_that_already_matches():
+    r = cli.search_result('0003E230: the start is already a MATCH\n   CONFLICT: 0x1 is declared as a here\n')
+    assert r['best'] == 'MATCH CONFLICT' and r['conflicts'] == ['0x1 is declared as a here']
+    r = cli.search_result('error: no unit\n')
+    assert r['best'] is None and r['note'] == 'error: no unit'
+
+
+def test_search_all_lines_take_extra_start_files():
+    assert cli.list_line('0003E230') == (0x3E230, None, [])
+    assert cli.list_line('3E230 a.cpp') == (0x3E230, 'a.cpp', [])
+    assert cli.list_line('3E230 a.cpp b.cpp c.cpp') == (0x3E230, 'a.cpp', ['b.cpp', 'c.cpp'])
 
 
 def test_search_works_on_the_body_with_its_braces_on_their_own_lines(bench):

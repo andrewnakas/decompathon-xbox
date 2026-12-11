@@ -131,6 +131,36 @@ def test_call_set_flags_argument_setup_in_another_order():
     assert s[a]['blame'] >= 1
 
 
+def test_call_set_counts_each_differing_instruction_once():
+    # two calls of one callee whose windows overlap: the differing instruction between them is one
+    a = 0x12000
+    retail = code(lambda at: call(at, a), bytes.fromhex('6a01'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(lambda at: call(at, a), bytes.fromhex('6a02'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    s = evidence.call_set(rx, ry, ops)
+    assert len(evidence.differing_retail(ops)) == 1
+    assert s[a]['blame'] == 1
+
+
+def test_call_set_does_not_call_moved_instructions_around_equal_pushes_an_order():
+    a = 0x12000
+    # push 0; mov ecx, esi; push 0; call  against  push 0; push 0; mov ecx, esi; call: both arguments are 0
+    retail = code(bytes.fromhex('6a00' '8bce' '6a00'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('6a00' '6a00' '8bce'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    assert evidence.call_set(rx, ry, ops)[a]['setup'] == 'schedule'
+    # a lea that moved across a load of a struct copy, the pushes unchanged
+    retail = code(bytes.fromhex('8d5724' '8b4604' '894708' '52'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('8b4604' '8d5724' '894708' '52'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    assert evidence.call_set(rx, ry, ops)[a]['setup'] == 'schedule'
+    # the same two loads pushed in the other order: an argument order
+    retail = code(bytes.fromhex('8b4604' '50' '8b4e08' '51'), lambda at: call(at, a), bytes.fromhex('c3'))
+    ours = code(bytes.fromhex('8b4e08' '51' '8b4604' '50'), lambda at: call(at, a), bytes.fromhex('c3'))
+    rx, ry, ops = _aligned(retail, ours)
+    assert evidence.call_set(rx, ry, ops)[a]['setup'] == 'order'
+
+
 # ------------------------------------------------------------------ frames
 
 def test_frame_cells_report_two_locals_exchanged():

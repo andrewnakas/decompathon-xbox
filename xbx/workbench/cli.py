@@ -509,7 +509,30 @@ def cmd_search(a):
         sys.exit(f'error: {e}')
     best = s.run()
     if best is not None:
-        print(f'best: {search.fmt(best.v)}  (files and log in {show(s.out)})')
+        print(f'best: {s.show(best)}  (files and log in {show(s.out)})')
+
+
+def list_line(line):
+    """One line of a search-all list: ADDR [START_FILE [ALSO_FILE...]] -> (addr, start, [also])."""
+    parts = line.split()
+    return address(parts[0]), (parts[1] if len(parts) > 1 else None), parts[2:]
+
+
+def search_result(text):
+    """What a search's output says: start, best (with its tags), candidates, last file written, the
+    outside-the-body hint, declaration conflicts, and the last line when there is no result line."""
+    m = re.search(r'== done \S+: start (.*?) -> best (.*?) in (\d+)s, (\d+) candidates', text)
+    files = re.findall(r'^(?:\S+ )?(best_\d+\.\w+|flag_\d+\.\w+): ', text, re.M)    # the log file's lines start with the time
+    hint = re.search(r'HINT: (the difference points outside.*)', text)
+    conflicts = re.findall(r'^\s*CONFLICT: (.*)$', text, re.M)
+    r = dict(start=m.group(1) if m else None, best=m.group(2) if m else None,
+             candidates=int(m.group(4)) if m else 0, file=files[-1] if files else None,
+             note='', outside=hint.group(1) if hint else '', conflicts=conflicts)
+    if not m and re.search(r'^\S+: the start is already a MATCH', text, re.M):
+        r['start'] = r['best'] = 'MATCH' + (' CONFLICT' if conflicts else '')
+    elif not m:
+        r['note'] = (text.strip().splitlines() or ['no output'])[-1][:200]
+    return r
 
 
 def cmd_search_all(a):
@@ -524,35 +547,30 @@ def cmd_search_all(a):
             line = line.split('#')[0].strip()
             if not line:
                 continue
-            parts = line.split()
-            addr = address(parts[0])
-            start = parts[1] if len(parts) > 1 else None
+            addr, start, also = list_line(line)
             if start is None and scorer.tree_unit(addr) is None:
                 print(f'{addr:08X}: no unit in the tree and no start file given; skipped', file=sys.stderr)
                 continue
-            jobs.append((addr, start))
+            jobs.append((addr, start, also))
     out = os.path.join(project.out, 'search-all')
     os.makedirs(out, exist_ok=True)
     wrap = shlex.split(a.wrap) if a.wrap else []
 
     def one(job):
-        addr, start = job
+        addr, start, also = job
         cmd = wrap + [sys.executable, '-m', 'xbx.cli', 'search', f'{addr:08X}', '--time-limit', str(a.budget)]
         if start:
             cmd += ['--start', start]
+        if also:
+            cmd += ['--also'] + also
         t0 = time.time()
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=a.budget * 4 + 600)
         text = p.stdout + p.stderr
         with open(os.path.join(out, f'{addr:08X}.log'), 'w', encoding='utf-8') as f:
             f.write(text)
-        m = re.search(r'== done \S+: start (.*?) -> best (.*?) in (\d+)s, (\d+) candidates', text)
-        files = re.findall(r'^\S+ (best_\d+\.\w+|flag_\d+\.\w+): ', text, re.M)
-        hint = re.search(r'HINT: (the difference points outside.*)', text)
-        r = dict(addr=f'{addr:08X}', start=m.group(1) if m else None, best=m.group(2) if m else None,
-                 seconds=round(time.time() - t0), candidates=int(m.group(4)) if m else 0,
-                 file=os.path.join(project.workdir(addr), 'search', files[-1]) if files else None,
-                 note='' if m else (text.strip().splitlines() or ['no output'])[-1][:200],
-                 outside=hint.group(1) if hint else '')
+        r = search_result(text)
+        r.update(addr=f'{addr:08X}', seconds=round(time.time() - t0),
+                 file=os.path.join(project.workdir(addr), 'search', r['file']) if r['file'] else None)
         print(f"{r['addr']}  {r['start'] or '-'}  ->  {r['best'] or r['note']}", flush=True)
         return r
 
@@ -561,18 +579,27 @@ def cmd_search_all(a):
 
     def rank(r):
         b = r['best'] or ''
-        if b == 'MATCH':
-            return (0, 0)
+        if b.startswith('MATCH'):
+            return (0, len(b))                  # a MATCH with no tag first
         g = re.search(r'dist (\d+)', b)
         g0 = re.search(r'dist (\d+)', r['start'] or '')
         gain = (int(g0.group(1)) - int(g.group(1))) if g and g0 else 0
         return (1, -gain, int(g.group(1)) if g else 10 ** 6)
     results.sort(key=rank)
-    lines = [f'{len(results)} functions, {sum(r["best"] == "MATCH" for r in results)} MATCH, budget {a.budget:.0f}s each', '']
+    matches = [r for r in results if (r['best'] or '').startswith('MATCH')]
+    tagged = collections.Counter(t for r in matches for t in r['best'].split()[1:])
+    lines = [f'{len(results)} functions, {len(matches)} MATCH'
+             + ''.join(f', {n} of them {t}' for t, n in sorted(tagged.items()))
+             + f', budget {a.budget:.0f}s each', '']
+    if tagged:
+        lines += ['UNCHECKED: the equivalence check could not read the start, so only the text rules held the '
+                  'candidates back: read the MATCH against the start. CONFLICT: it declares an address otherwise '
+                  'than a matched unit (xbx match --strict refuses it).', '']
     for r in results:
         lines.append(f"{r['addr']}  {r['start'] or '-':>36}  ->  {r['best'] or r['note']}"
                      + (f"   {show(r['file'])}" if r['file'] else '')
-                     + (f"\n          {r['outside']}" if r['outside'] else ''))
+                     + (f"\n          {r['outside']}" if r['outside'] else '')
+                     + ''.join(f"\n          CONFLICT: {c}" for c in r['conflicts']))
     with open(os.path.join(out, 'summary.txt'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
     with open(os.path.join(out, 'summary.json'), 'w', encoding='utf-8') as f:
@@ -625,7 +652,7 @@ def parser():
                    help='also start from the N best variants of the function in the ledger (default 4)')
     q = sub.add_parser('search-all')
     q.add_argument('--list', required=True, metavar='FILE',
-                   help='one function per line: ADDR [START_FILE]; # starts a comment')
+                   help='one function per line: ADDR [START_FILE [ALSO_FILE...]] (the extra files go to --also); # starts a comment')
     q.add_argument('--budget', type=float, default=300, metavar='S', help='seconds per function (default 300)')
     q.add_argument('--workers', type=int, default=1, metavar='N', help='searches at a time (default 1)')
     q.add_argument('--wrap', metavar='CMD', help="a command prefix for each search, e.g. a memory gate: "

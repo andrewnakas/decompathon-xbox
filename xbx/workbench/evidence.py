@@ -431,43 +431,92 @@ def calls(ins):
 
 def call_set(x, y, ops, window=8):
     """Call targets of retail (x) against ours (y): {target: dict(retail=n, ours=n, blame=differing
-    instructions within `window` before and after retail's calls, setup='order' when the instructions
-    setting up a paired call are the same multiset in another order)}."""
-    differing = set()
+    retail instructions within `window` before and after any of retail's calls of it, each counted once,
+    setup='order' when the arguments of a paired call are the same values pushed in another order,
+    'schedule' when the instructions setting it up are retail's in another order but the arguments go
+    in the same order, 'differs' otherwise)}."""
+    differing = differing_retail(ops)
     pair = {}
     for op, i1, i2, j1, j2 in ops:
-        if op != 'equal':
-            differing.update(range(i1, i2))
         if op == 'equal' or (op == 'replace' and i2 - i1 == j2 - j1):
             for d in range(i2 - i1):
                 pair[i1 + d] = j1 + d
     out = collections.defaultdict(lambda: dict(retail=0, ours=0, blame=0, setup=''))
+    near = collections.defaultdict(set)
     for k, t in calls(x):
         e = out[t]
         e['retail'] += 1
-        e['blame'] += sum(1 for n in range(max(0, k - window), min(len(x), k + window + 1)) if n in differing)
+        near[t].update(n for n in range(max(0, k - window), min(len(x), k + window + 1)) if n in differing)
         j = pair.get(k)
         if j is not None and direct_target(y[j]) == t:
             a = _setup(x, k)
             b = _setup(y, j)
-            if a != b and sorted(a) == sorted(b):
-                e['setup'] = 'order'
-            elif a != b and e['setup'] != 'order':
-                e['setup'] = 'differs'
+            if a == b:
+                continue
+            if sorted(a) == sorted(b):
+                va, vb = _arg_values(x, k), _arg_values(y, j)
+                setup = 'order' if va != vb and sorted(va) == sorted(vb) else 'schedule'
+            else:
+                setup = 'differs'
+            rank = ('', 'schedule', 'differs', 'order')
+            if rank.index(setup) > rank.index(e['setup']):
+                e['setup'] = setup
+    for t, ks in near.items():
+        out[t]['blame'] = len(ks)
     for k, t in calls(y):
         out[t]['ours'] += 1
     return dict(out)
 
 
-def _setup(ins, k):
-    """Masked texts of the instructions from the previous call (or branch) up to the call at k."""
-    out = []
+def differing_retail(ops):
+    """Indices of retail's instructions in the non-equal blocks of an alignment."""
+    out = set()
+    for op, i1, i2, j1, j2 in ops:
+        if op != 'equal':
+            out.update(range(i1, i2))
+    return out
+
+
+def _mask(i):
+    t = re.sub(r'\b(e?[abcd]x|[abcd][lh]|e?[sd]i|ebp)\b', 'R', i.mnemonic + ' ' + i.op_str)
+    return re.sub(r'0x[0-9a-f]{5,}', 'ADDR', t)
+
+
+def _setup_start(ins, k):
     n = k - 1
     while n >= 0 and not ins[n].mnemonic.startswith(('call', 'j', 'ret')) and k - n <= 12:
-        t = re.sub(r'\b(e?[abcd]x|[abcd][lh]|e?[sd]i|ebp)\b', 'R', ins[n].mnemonic + ' ' + ins[n].op_str)
-        out.append(re.sub(r'0x[0-9a-f]{5,}', 'ADDR', t))
         n -= 1
-    return list(reversed(out))
+    return n + 1
+
+
+def _setup(ins, k):
+    """Masked texts of the instructions from the previous call (or branch) up to the call at k."""
+    return [_mask(i) for i in ins[_setup_start(ins, k):k]]
+
+
+def _arg_values(ins, k):
+    """The values the setup of the call at k passes on the stack, in the order they are placed: a push
+    of a register is named by the instruction that last wrote it in the setup (masked), any other push
+    or store to [esp...] by its own masked text. Two setups with equal lists pass the same arguments in
+    the same order, whatever else moved between them."""
+    start = _setup_start(ins, k)
+    out = []
+    for n in range(start, k):
+        i = ins[n]
+        value = None
+        if i.mnemonic == 'push':
+            op = i.operands[0]
+            if op.type == x86.X86_OP_REG:
+                r = family(i.reg_name(op.reg))
+                src = next((ins[m] for m in range(n - 1, start - 1, -1) if r in _written(ins[m])), None)
+                value = _mask(src) if src is not None else 'R'
+            else:
+                value = _mask(i)
+        elif any(b == 'esp' for b, *_ in _mem(i)) and i.operands and i.operands[0].type == x86.X86_OP_MEM:
+            value = _mask(i)
+        if value is not None:
+            out.append(value)
+    return out
 
 
 # ------------------------------------------------------------------ global blocks

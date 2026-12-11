@@ -21,6 +21,7 @@ import collections, difflib, itertools, os, random, re, time
 from . import classify, equiv, ledger, levers, metrics, mutators, scorer
 
 SEARCH_TOOL_TIMEOUT = 30  # seconds one compiler run may take during a search (XBX_TOOL_TIMEOUT overrides)
+NEAR_CALLS_MIN = 4         # fewer differing instructions than this are next to some call in most functions
 NUMBERS = ('match', 'lock', 'dist', 'sem', 'frame', 'first')
 
 
@@ -61,6 +62,18 @@ def fmt(v):
     if v.get('cdist') is not None and (v['cdist'], v.get('csem')) != (v['dist'], v['sem']):
         code = f" (code only: dist {v['cdist']} sem {v['csem']})"
     return f"lock {v['lock']} dist {v['dist']} sem {v['sem']}{code}"
+
+
+def declaration_conflicts(addr, text):
+    """What `xbx match --strict` adds to a matched unit's verdict (names.conflicts): every address the
+    text declares otherwise than the matched units of the tree do. The unit of the tree at addr, which
+    this text would replace, is left out of the index."""
+    from .. import names
+    project, compiler, _ = scorer.session()
+    tree = scorer.tree_unit(addr)
+    known = names.index(project, compiler, skip=[tree] if tree else [])
+    verdict, _ = scorer.examine(addr, text, origin='search:declarations', keep=False)
+    return names.conflicts(known, verdict, project)
 
 
 def ledger_rates():
@@ -107,6 +120,8 @@ class Search:
         self.written = 0
         self.deadline = 0
         self.classes, self.hint_keys = [], set()
+        self.conflicts = []                         # the best MATCH's declarations the tree has otherwise
+        self.final = None                           # the state run() returns
 
     # ---------------------------------------------------------------- text
     def full(self, body):
@@ -115,6 +130,20 @@ class Search:
         need = [n for n in mutators.HELPERS
                 if f'{n}_{self.addr:08x}(' in body and f'{n}_{self.addr:08x}(' not in self.text0]
         return mutators.with_helpers(text, self.addr, need)
+
+    def tags(self, st):
+        """Words after a MATCH that keep it from being taken as it is: UNCHECKED when the body differs
+        from the start's and the equivalence check could not read the start (only the text rules held
+        the candidates back), CONFLICT when it declares an address otherwise than the tree."""
+        out = []
+        if st.v.get('match') and not self.checked and st.body != self.body0:
+            out.append('UNCHECKED')
+        if st.v.get('match') and self.conflicts and st is self.final:
+            out.append('CONFLICT')
+        return ''.join(' ' + t for t in out)
+
+    def show(self, st):
+        return fmt(st.v) + self.tags(st)
 
     def log(self, msg):
         self.say(msg)
@@ -167,7 +196,7 @@ class Search:
         finally:
             os.remove(path)
         found = evidence.call_set(rx, ry, ops)
-        differing = sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in ops if op != 'equal')
+        differing = len(evidence.differing_retail(ops))    # what blame counts: retail's side, each once
         notes = []
         for t, e in found.items():
             name = f'{t:08X}' if t is not None else 'an indirect call'
@@ -176,9 +205,9 @@ class Search:
             elif e['setup'] == 'order':
                 notes.append(f'{name} set up in another order')
         blame = max((e['blame'] for e in found.values()), default=0)
-        if differing and blame * 2 >= differing and not notes:
+        if differing >= NEAR_CALLS_MIN and blame * 2 >= differing and not notes:
             t = max(found, key=lambda k: found[k]['blame'])
-            notes.append(f'{blame} of {differing} differing instructions are next to calls of '
+            notes.append(f'{blame} of {differing} differing retail instructions are next to calls of '
                          + (f'{t:08X}' if t is not None else 'an indirect call'))
         if not notes:
             return None
@@ -373,13 +402,28 @@ class Search:
         ledger.set_path(self.addr, st.hash, path)
         diff = [l.rstrip('\n') for l in difflib.unified_diff(self.body0.splitlines(True), st.body.splitlines(True), n=0)
                 if not l.startswith(('---', '+++'))]
-        self.log(f'{name}: {fmt(st.v)} (start {fmt(start.v)}) after {self.compiles} candidates'
+        self.log(f'{name}: {self.show(st)} (start {fmt(start.v)}) after {self.compiles} candidates'
                  + (f'  FLAGS {"; ".join(st.flags)}' if st.flags else ''))
         for p in st.path:
             self.log(f'    step: {p}')
         for l in diff[:40]:
             self.log(f'    {l}')
         return path
+
+    def check_match(self, best):
+        """Sets self.final; for a MATCH, logs what keeps it from being used as it is (tags)."""
+        self.final = best
+        if not best.v.get('match'):
+            return
+        try:
+            self.conflicts = declaration_conflicts(self.addr, best.text)
+        except Exception as e:  # noqa: BLE001
+            self.log(f'   the declaration check failed ({type(e).__name__} {str(e)[:120]}): run xbx match --strict')
+        for c in self.conflicts:
+            self.log('   CONFLICT: ' + c)
+        if not self.checked and best.body != self.body0:
+            self.log('   UNCHECKED: the equivalence check could not read the start; read the MATCH against the '
+                     'start before using it')
 
     # ---------------------------------------------------------------- main loop
     def begin(self):
@@ -450,6 +494,7 @@ class Search:
             return None
         if start.v.get('match'):
             self.log(f'{self.addr:08X}: the start is already a MATCH')
+            self.check_match(start)
             return start
         if start.v['dist'] == 0 and start.v['lock'] == 0:
             self.log(f'{self.addr:08X}: the code already equals retail up to address fields; what is left is not a '
@@ -519,7 +564,8 @@ class Search:
                     elif a.key < flagged.key and a.key < best.key:
                         flagged = a
                         self.write(a, start)
-        self.log(f'== done {self.addr:08X}: start {fmt(start.v)} -> best {fmt(best.v)} in {time.time() - t0:.0f}s, '
+        self.check_match(best)
+        self.log(f'== done {self.addr:08X}: start {fmt(start.v)} -> best {self.show(best)} in {time.time() - t0:.0f}s, '
                  f'{self.compiles} candidates scored (ledger hits included), {len(self.pool)} distinct states that compiled')
         self.log('   per mutator (tried/compile errors/improved the parent): ' + ' '.join(
             f'{n}={self.tries[n]}/{self.errors[n]}/{self.wins[n]}' for n in sorted(self.tries, key=lambda n: -self.tries[n])))
