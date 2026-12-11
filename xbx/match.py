@@ -16,6 +16,10 @@ the symbol our object names there.
     address retail implies, every reference to it must imply the same one,
     and its contents are then compared there, by the same rules.
 
+  - file-static data (`static`, not global) is placed the same way and compared
+    there, uninitialised data with zeros; a rider (a same-file callee's body
+    named func_XXXXXXXX, whose own unit is matched) is compared at its address.
+
 So a wrong constant, string, table entry or call target is a difference, and
 everything the object would put in the image is either verified or refused.
 """
@@ -71,6 +75,7 @@ class Verdict:
     placement: dict = field(default_factory=dict, repr=False)   # block key -> retail address
     via: dict = field(default_factory=dict, repr=False)         # block key -> name of the block that placed it
     discarded: set = field(default_factory=set, repr=False)     # compiler-made COMDATs retail took from elsewhere
+    riders: list = field(default_factory=list)     # addresses of callee bodies placed and proven, not credited
 
     @property
     def status(self):
@@ -269,12 +274,16 @@ class Matcher:
             v.problems.append(f'{name}: retail refers to {addr:#x}, which is not {block.size} bytes inside a section')
             return
         if sec.is_bss:
-            v.problems.append(f'{name}: the unit defines uninitialised data; declare it extern (data_XXXXXXXX)')
-            return
-        if any(sec.name.startswith(p) for p in BANNED_SECTIONS):
+            # file-static data (owner ruling): a `static` the unit's own code refers to, placed where retail's
+            # references put it and compared there with zeros. A global (external) stays extern
+            if any(s.storage == coff.CLASS_EXTERNAL for s in block.symbols):
+                v.problems.append(f'{name}: the unit defines uninitialised global data; declare it extern '
+                                  '(data_XXXXXXXX), or make it static if only this file uses it')
+                return
+        elif any(sec.name.startswith(p) for p in BANNED_SECTIONS):
             v.problems.append(f'{name}: the unit emits {sec.name} (a dynamic initialiser or thread-local data)')
             return
-        if addr + block.size > home.va + home.rsize:
+        elif addr + block.size > home.va + home.rsize:
             v.problems.append(f'{name}: retail refers to {addr:#x}, in the zero-filled part of {home.name}; '
                               'a constant cannot live there')
             return
@@ -304,22 +313,33 @@ class Matcher:
                         v.problems.append(f'{name}: exception-handling code would sit on the function at '
                                           f'{wrong[0]["_addr"]:#x}')
                     # identical stubs of different functions are folded into one: a row lists every parent
+                    mine = {unit.addr, *v.riders}
                     strangers = [r for r in rows if r.get('parent')
-                                 and unit.addr not in {int(a, 16) for a in r['parent'].split()}]
+                                 and not mine & {int(a, 16) for a in r['parent'].split()}]
                     if strangers:
                         v.problems.append(f'{name}: exception-handling stub {strangers[0]["_addr"]:#x} belongs to '
                                           f'the function at {strangers[0]["parent"]}')
-                elif not generated:
-                    v.problems.append(f'{name}: a second function rides in this unit (an out-of-line copy of an '
-                                      'inline function, or a helper that was not inlined); declare it extern')
-                v.covers += [r['_addr'] for r in rows]
+                if not eh and not generated:
+                    if not self._rider(block, addr, rows, v):
+                        return
+                    v.riders.append(addr)          # proven at its address, credited to the callee's own unit
+                else:
+                    v.covers += [r['_addr'] for r in rows]
             elif any(s.storage == coff.CLASS_EXTERNAL for s in block.symbols) and not sec.comdat:
                 v.problems.append(f'{name}: the unit defines a global; declare it extern (data_XXXXXXXX)')
-            elif any(units.placeholder(s.name) for s in block.symbols):
-                v.problems.append(f'{name}: the unit defines data it should only declare (extern)')
+            else:
+                # a file-static the unit names data_XXXXXXXX must sit where its name says
+                for s in block.symbols:
+                    hit = units.placeholder(s.name)
+                    if hit and s.storage != coff.CLASS_STATIC:
+                        v.problems.append(f'{name}: the unit defines data it should only declare (extern)')
+                        break
+                    if hit and (hit[0] != 'data' or hit[1] != addr):
+                        v.problems.append(f'{name}: retail refers to it at {addr:#x}, its name says {hit[1]:#x}')
+                        break
         v.placed.append((name, addr, block.size, kind))
 
-        ours, retail = block.data, image.read(addr, block.size)
+        ours, retail = block.data or bytes(block.size if sec.is_bss else 0), image.read(addr, block.size)
         skip = set()
         for r in block.relocations:
             k = r.offset - block.start
@@ -345,6 +365,29 @@ class Matcher:
             else:
                 v.problems.append(f'{name} at {addr:#x} differs from retail: {len(diffs)} of {block.size} bytes, '
                                   f'first at +{diffs[0]:#x}')
+
+    def _rider(self, block, addr, rows, v):
+        """Whether a second function in the object is a rider (owner ruling): the body of a callee in the
+        same source file, named func_XXXXXXXX for the one function-table row it is placed on, whose own unit
+        is in the matched tier. Its bytes are then compared with retail there like the rest, so a rider that
+        does not compile to the callee's matched bytes fails the unit. Reports why not, else True."""
+        name = block.name
+        named = [units.placeholder(s.name) for s in block.symbols]
+        if not any(hit == ('func', addr) for hit in named) or any(units.alias(s.name) for s in block.symbols):
+            v.problems.append(f'{name}: a second function rides in this unit (an out-of-line copy of an '
+                              'inline function, or a helper that was not inlined); declare it extern, or, '
+                              f'if it is a callee from the same file whose unit matches, name it func_{addr:08X}')
+            return False
+        if len(rows) != 1 or rows[0]['_addr'] != addr:
+            v.problems.append(f'{name}: a rider must be exactly the function-table row at {addr:#x}')
+            return False
+        matched = getattr(self.project, 'matched_dir', None)
+        if self.strict and not (matched and os.path.isfile(os.path.join(matched, f'func_{addr:08X}.cpp'))):
+            v.problems.append(f'{name}: a rider\'s function needs its own matched unit (func_{addr:08X}.cpp in '
+                              'the matched tier) first')
+            return False
+        v.notes.append(f'{name}: rides along at {addr:#x} (the callee\'s body; credited to its own unit)')
+        return True
 
     @staticmethod
     def _generated(block, v):
