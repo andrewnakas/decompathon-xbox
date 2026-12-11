@@ -714,12 +714,14 @@ class Runner:
         if k == 'call':
             out = []
             for s1, f in self._callee(e[1], s):
+                # arguments last to first, as cl evaluates and pushes them (C++ leaves the order open), so a
+                # call nested in a later argument runs before an earlier argument's read, as in the code
                 args_states = [(s1, [])]
-                for a in e[2]:
+                for a in reversed(e[2]):
                     nxt = []
                     for s2, done in args_states:
                         for s3, v in self.values(a, s2):
-                            nxt.append((s3, done + [v]))
+                            nxt.append((s3, [v] + done))
                     args_states = nxt
                 for s2, args in args_states:
                     s2.flush()

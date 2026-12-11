@@ -325,3 +325,9 @@ def test_mine_classifies_simple_changes():
     assert 'test_form' in mine.classify('\n    if (x) f();\n', '\n    if (x > 0) f();\n')
     assert 'split_expr' in mine.classify('\n    x = a + b;\n', '\n    x = a;\n    x += b;\n')
     assert mine.classify('\n    int a;\n    int b;\n    f(a, b);\n', '\n    int b;\n    int a;\n    f(a, b);\n') == {'decl_move'}
+
+
+def test_equiv_accepts_a_call_argument_hoisted_into_a_local():
+    start = "\n    value = f(value, g(size, 1.0f), 0.5f);\n"
+    hoisted = "\n    float target = g(size, 1.0f);\n    value = f(value, target, 0.5f);\n"
+    assert equiv.equivalent(start, hoisted)[0] is True
