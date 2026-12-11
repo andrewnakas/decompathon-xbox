@@ -107,7 +107,7 @@ ADDR is hex, with or without `0x`.
 | `idiom ADDR [FILE]` | `xbx idiom 00011070` | each instruction only retail has, looked up in matched functions of the same owner: read their source for the spelling |
 | `exemplars ADDR [FILE]` | `xbx exemplars 00011070` | matched functions whose retail code contains retail's sequence at each divergent region, and the nearest matched functions overall |
 | `search ADDR [--start F] [--also F...] [--ancestors N] [--time-limit S] [--beam N] [--seed K] [--only m1,m2]` | `xbx search 00011070 --time-limit 600` | beam search over the source rewrites; improvements are reduced to the hunks that matter and written to `<XBX_OUT>/<addr>/search/` |
-| `search-all --list FILE [--budget S] [--workers N] [--wrap CMD]` | `xbx search-all --list park.txt --budget 300 --wrap 'memgate --need 1 --'` | one search per line of FILE (`ADDR [START_FILE]`), N at a time, then `<XBX_OUT>/search-all/summary.txt` (and `.json`): matches first, then by dist removed, with the best file and any hint that the difference is outside the body |
+| `search-all --list FILE [--budget S] [--workers N] [--wrap CMD]` | `xbx search-all --list park.txt --budget 300 --wrap 'memgate --need 1 --'` | one search per line of FILE (`ADDR [START_FILE [ALSO_FILE...]]`, the extra files passed as `--also`), N at a time, then `<XBX_OUT>/search-all/summary.txt` (and `.json`): matches first (tagged ones after the clean ones), then by dist removed, with the best file, any hint that the difference is outside the body, and any declaration conflict |
 | `mine --db DB [--db DB...] [--json OUT] [--top N]` | `xbx mine --db build/xbx/xbx.db` | every text in the ledgers paired with its nearest earlier text of the same function, each pair's change classified (statement order, declaration moved, compare flipped, local added or inlined, ...), the kinds ranked by the matches they came with, and the search mutators' success rates |
 | `callsites ADDR [--top N]`, `calls ADDR [FILE] [--window N]`, `frame ADDR [FILE]`, `blocks ADDR [FILE]` | `xbx calls 00011070` | retail's evidence outside the body: see [Strategies outside the body](#strategies-outside-the-body) |
 
@@ -198,7 +198,10 @@ therefore in that brace style: carry the change into the unit by hand.
   stores, the calls with their arguments and the return value; a candidate
   it shows to differ is refused (`refused as not equivalent` in the log).
   Loops are compared as opaque effects except short constant ones, which are
-  unrolled. A body it cannot read is not checked.
+  unrolled. A body it cannot read is not checked: the log says so at the
+  start, and a MATCH whose body differs from the start's is then reported as
+  `MATCH UNCHECKED` (in the `== done` line, the written file's line and
+  search-all's summary). Read such a match against the start before using it.
 - The beam also starts from the files given with `--also` (other drafts of
   the unit) and from the `--ancestors N` (default 4) best variants of the
   function in the ledger that have a file, each kept only when the text
@@ -212,8 +215,12 @@ therefore in that brace style: carry the change into the unit by hand.
   lines.
 - At the start the search reads retail's call evidence (as `xbx calls`) and
   prints a `HINT:` when a callee is called a different number of times, a call
-  is set up in another order, or most of the difference is next to calls:
-  see [Strategies outside the body](#strategies-outside-the-body).
+  passes its arguments in another order (the values pushed, compared in
+  order; instructions that only moved around the pushes, or pushes of equal
+  values in another order, are scheduling and give no hint), or most of the
+  differing retail instructions (at least four, each counted once) are within
+  a few instructions of calls: see
+  [Strategies outside the body](#strategies-outside-the-body).
 - Each candidate is scored through the ledger with origin `search:<mutator>`.
   The mutators are weighted by the classes and observations of the starting
   diff and by how often each has improved its parent across every function in
@@ -231,6 +238,11 @@ therefore in that brace style: carry the change into the unit by hand.
   alone, kept reverted when the result is no worse) and written to
   `search/best_NNNN.cpp` with a line in `search/log.txt`. `lock_NNNN.cpp` is a
   body with a lower lockstep count that is not the best by distance.
+- A `MATCH` is checked as `xbx match --strict` checks a unit against the
+  tree's other units (`names.conflicts`: one address, one declaration). An
+  address the winner declares otherwise than a matched unit gives a
+  `CONFLICT:` line and the tag `MATCH CONFLICT`; the gate would refuse it
+  until the declaration is the tree's.
 - It stops at a `MATCH`, when the time is up, or when nothing is left to try.
   The time is checked between compiles, and scoring the start counts. It
   stops at once when the start's code already equals retail's up to address
@@ -261,7 +273,7 @@ moves.
 | command | example | what it prints |
 | --- | --- | --- |
 | `callsites ADDR` | `xbx callsites 00011070` | every retail call of the function: each argument (constant, a local's address, a narrow value widened with `movzx`/`movsx`, a float stored with `fstp [esp]`, a member, a global), what `ecx` and `edx` hold, who pops the stack, a per-argument summary, and the declaration the tree uses. Matched callers are marked: read how their source writes the call |
-| `calls ADDR [FILE]` | `xbx calls 00011070` | call targets of retail and ours with their counts, the differing instructions within `--window` (default 8) instructions of each retail call, and `order` where a call's argument setup is retail's instructions in another order |
+| `calls ADDR [FILE]` | `xbx calls 00011070` | call targets of retail and ours with their counts, the differing retail instructions within `--window` (default 8) instructions of its retail calls (each counted once), and the setup: `order` where the call pushes retail's argument values in another order, `schedule` where only the instructions around the pushes moved, `differs` otherwise |
 | `frame ADDR [FILE]` | `xbx frame 00011070` | every stack cell each side touches (offsets from esp at entry: `-0x10` a local, `arg+0x4` the first argument), paired through the aligned listing, with access size and counts; `MOVED` cells and exchanged pairs |
 | `blocks ADDR [FILE]` | `xbx blocks 00011070` | globals one side reaches through a base register (`mov ecx, offset g; mov [ecx+8], eax`), against the addresses the other side names directly |
 
@@ -365,6 +377,20 @@ function by itself. The search mutators, over about 470,000 tries recorded in
 those ledgers, improved their parent rarely (ablation 3%, tail duplication
 1.2%, inlining a temporary 0.9%, the rest below); that is what the priors and
 the levers above are for.
+
+## Worktrees
+
+`toolchain/` is not tracked, so a new `git worktree` of a project has no
+compiler and no Wine prefix. With `XBX_MSVC` unset the commands fail at once;
+with the compiler linked but no prefix, Wine builds a new prefix on the first
+compile, which takes minutes and looks like a hung `cl.exe` (and every
+timeout retries it). Link both to the main clone before the first compile:
+
+    ln -s /path/to/main-clone/toolchain/msvc       toolchain/msvc
+    ln -s /path/to/main-clone/toolchain/wineprefix toolchain/wineprefix
+
+(or set `XBX_MSVC` and `XBX_WINEPREFIX`). The commands print a warning when
+the project is a worktree whose prefix does not exist.
 
 ## The ledger
 
