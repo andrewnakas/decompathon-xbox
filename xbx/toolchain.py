@@ -245,7 +245,27 @@ class Compiler:
         return out
 
 
+def worktree_trap(project):
+    """A warning when the project is a git worktree (its .git is a file) whose Wine prefix does not
+    exist yet: toolchain/ is not tracked, so a fresh worktree has neither the compiler nor a prefix,
+    and Wine would build a new prefix on the first compile while cl.exe seems to hang. None otherwise."""
+    if WINDOWS or os.environ.get('XBX_WINEPREFIX') or not os.path.isfile(os.path.join(project.root, '.git')):
+        return None
+    if os.path.exists(os.path.join(project.wineprefix, 'system.reg')):
+        return None
+    return (f'warning: {project.root} is a git worktree without a Wine prefix ({project.wineprefix}): the first '
+            'compile would build a new one and seem to hang. Symlink toolchain/msvc and toolchain/wineprefix to '
+            'the main clone\'s (docs/WORKBENCH.md, "Worktrees"), or set XBX_MSVC and XBX_WINEPREFIX.')
+
+
+_warned = set()
+
+
 def for_project(project):
+    trap = worktree_trap(project)
+    if trap and project.root not in _warned:
+        _warned.add(project.root)
+        print(trap, file=sys.stderr)
     return Compiler(project.msvc, project.wineprefix)
 
 

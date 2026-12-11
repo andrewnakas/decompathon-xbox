@@ -81,3 +81,18 @@ def test_a_run_that_does_not_end_is_killed_with_its_children(tmp_path):
     c = toolchain.Compiler(str(tmp_path / 'msvc'), None, timeout=1)
     with pytest.raises(subprocess.TimeoutExpired):
         c._once(['sh', '-c', 'sleep 30'], str(tmp_path), dict(os.environ), str(tmp_path / 'output.txt'))
+
+
+def test_a_worktree_without_a_wine_prefix_is_warned_about(tmp_path, monkeypatch):
+    import types
+    monkeypatch.setattr(toolchain, 'WINDOWS', False)
+    monkeypatch.delenv('XBX_WINEPREFIX', raising=False)
+    project = types.SimpleNamespace(root=str(tmp_path), wineprefix=str(tmp_path / 'toolchain' / 'wineprefix'))
+    (tmp_path / '.git').mkdir()
+    assert toolchain.worktree_trap(project) is None                 # the main clone
+    (tmp_path / '.git').rmdir()
+    (tmp_path / '.git').write_text('gitdir: /elsewhere/.git/worktrees/x\n')
+    assert 'toolchain/wineprefix' in toolchain.worktree_trap(project)
+    os.makedirs(project.wineprefix)
+    (tmp_path / 'toolchain' / 'wineprefix' / 'system.reg').write_text('')
+    assert toolchain.worktree_trap(project) is None                 # linked (or built) already
