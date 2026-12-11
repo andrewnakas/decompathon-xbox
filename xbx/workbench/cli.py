@@ -8,6 +8,7 @@
     xbx exemplars ADDR [FILE]        matched functions containing retail's idiom at each divergent region
     xbx idiom ADDR [FILE]            each retail-only instruction looked up in matched code of the same owner
     xbx search ADDR                  structural beam search over the source mutators (workbench/search.py)
+    xbx search-all --list FILE       a search per function of a list, then a ranked summary
 
 Retail's evidence outside the body (workbench/evidence.py; docs/WORKBENCH.md, "Strategies outside the body"):
     xbx callsites ADDR               how every retail caller sets up this function's arguments
@@ -510,6 +511,71 @@ def cmd_search(a):
         print(f'best: {search.fmt(best.v)}  (files and log in {show(s.out)})')
 
 
+def cmd_search_all(a):
+    """Works a park list: one search per address (each in its own process, up to --workers
+    at a time, each started through --wrap when given), then a ranked summary."""
+    import json, shlex, subprocess, time
+    from concurrent.futures import ThreadPoolExecutor
+    project = scorer.session()[0]
+    jobs = []
+    with open(a.list, encoding='utf-8') as f:
+        for line in f:
+            line = line.split('#')[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            addr = address(parts[0])
+            start = parts[1] if len(parts) > 1 else None
+            if start is None and scorer.tree_unit(addr) is None:
+                print(f'{addr:08X}: no unit in the tree and no start file given; skipped', file=sys.stderr)
+                continue
+            jobs.append((addr, start))
+    out = os.path.join(project.out, 'search-all')
+    os.makedirs(out, exist_ok=True)
+    wrap = shlex.split(a.wrap) if a.wrap else []
+
+    def one(job):
+        addr, start = job
+        cmd = wrap + [sys.executable, '-m', 'xbx.cli', 'search', f'{addr:08X}', '--time-limit', str(a.budget)]
+        if start:
+            cmd += ['--start', start]
+        t0 = time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=a.budget * 4 + 600)
+        text = p.stdout + p.stderr
+        with open(os.path.join(out, f'{addr:08X}.log'), 'w', encoding='utf-8') as f:
+            f.write(text)
+        m = re.search(r'== done \S+: start (.*?) -> best (.*?) in (\d+)s, (\d+) candidates', text)
+        files = re.findall(r'^\S+ (best_\d+\.\w+|flag_\d+\.\w+): ', text, re.M)
+        r = dict(addr=f'{addr:08X}', start=m.group(1) if m else None, best=m.group(2) if m else None,
+                 seconds=round(time.time() - t0), candidates=int(m.group(4)) if m else 0,
+                 file=os.path.join(project.workdir(addr), 'search', files[-1]) if files else None,
+                 note='' if m else (text.strip().splitlines() or ['no output'])[-1][:200])
+        print(f"{r['addr']}  {r['start'] or '-'}  ->  {r['best'] or r['note']}", flush=True)
+        return r
+
+    with ThreadPoolExecutor(max(1, a.workers)) as ex:
+        results = list(ex.map(one, jobs))
+
+    def rank(r):
+        b = r['best'] or ''
+        if b == 'MATCH':
+            return (0, 0)
+        g = re.search(r'dist (\d+)', b)
+        g0 = re.search(r'dist (\d+)', r['start'] or '')
+        gain = (int(g0.group(1)) - int(g.group(1))) if g and g0 else 0
+        return (1, -gain, int(g.group(1)) if g else 10 ** 6)
+    results.sort(key=rank)
+    lines = [f'{len(results)} functions, {sum(r["best"] == "MATCH" for r in results)} MATCH, budget {a.budget:.0f}s each', '']
+    for r in results:
+        lines.append(f"{r['addr']}  {r['start'] or '-':>36}  ->  {r['best'] or r['note']}"
+                     + (f"   {show(r['file'])}" if r['file'] else ''))
+    with open(os.path.join(out, 'summary.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+    with open(os.path.join(out, 'summary.json'), 'w', encoding='utf-8') as f:
+        json.dump(results, f, indent=1)
+    print('\n'.join([''] + lines + ['', f'summary in {show(os.path.join(out, "summary.txt"))}']))
+
+
 def parser():
     p = argparse.ArgumentParser(prog='xbx', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -550,13 +616,20 @@ def parser():
     q.add_argument('--beam', type=int, default=6, metavar='N')
     q.add_argument('--seed', type=int, default=0)
     q.add_argument('--only', help='comma-separated mutator names (workbench/mutators.py NAMES)')
+    q = sub.add_parser('search-all')
+    q.add_argument('--list', required=True, metavar='FILE',
+                   help='one function per line: ADDR [START_FILE]; # starts a comment')
+    q.add_argument('--budget', type=float, default=300, metavar='S', help='seconds per function (default 300)')
+    q.add_argument('--workers', type=int, default=1, metavar='N', help='searches at a time (default 1)')
+    q.add_argument('--wrap', metavar='CMD', help="a command prefix for each search, e.g. a memory gate: "
+                   "--wrap 'memgate --need 1 --'")
     return p
 
 
 def main(argv=None):
     a = parser().parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        globals()['cmd_' + a.cmd](a)
+        globals()['cmd_' + a.cmd.replace('-', '_')](a)
     except (project_module.ProjectError, ToolError) as e:
         sys.exit(f'error: {e}')
     except BrokenPipeError:
