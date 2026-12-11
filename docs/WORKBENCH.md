@@ -792,5 +792,6 @@ are kept, and switch tables are listed as data:
       ...
       0068  dd $L309 (+0x14)
 
-`objdump -d` on the same object folds the `$L` labels into the listing as
-if they started functions, which is why this exists.
+`objdump -d` on the same object restarts decoding at every `$L` label the
+compiler leaves in the symbol table, inside instructions too, so its listing
+of these objects is mostly `.byte` and wrong instructions.
