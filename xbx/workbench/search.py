@@ -75,8 +75,9 @@ def ledger_rates():
 
 
 class Search:
-    def __init__(self, addr, start=None, seconds=1200, beam=6, seed=0, only=None, log=print):
+    def __init__(self, addr, start=None, seconds=1200, beam=6, seed=0, only=None, log=print, also=(), ancestors=0):
         self.addr, self.seconds, self.width = addr, seconds, beam
+        self.also, self.ancestors = list(also), ancestors
         self.project, compiler, _ = scorer.session()
         if not os.environ.get('XBX_TOOL_TIMEOUT'):   # a compile takes a second or two: a wedged one must not eat minutes
             compiler.timeout = min(compiler.timeout, SEARCH_TOOL_TIMEOUT)
@@ -397,6 +398,50 @@ class Search:
                 self.log('   the start scores differently with its braces on their own lines; searching it as written')
         return self.admit(self.body0, text, v, None, '')
 
+    def other_starts(self):
+        """More starting points for the beam: the files given with --also and the best --ancestors
+        variants of the ledger that have a file, each kept when the text outside the body is the
+        start's, it passes legal.py against the start and equiv.py finds it equivalent to it."""
+        texts = []
+        for p in self.also:
+            try:
+                texts.append((scorer.read(p), os.path.basename(p)))
+            except OSError:
+                pass
+        if self.ancestors:
+            from . import ledger
+            for row in ledger.history(self.addr, self.ancestors * 4):
+                p = row[8]
+                if p and os.path.exists(p) and len(texts) < len(self.also) + self.ancestors:
+                    texts.append((scorer.read(p), f'ledger {os.path.basename(p)}'))
+        s0, e0 = mutators.function_body(self.text0, self.addr)
+        outside = self.text0[:s0] + self.text0[e0:]
+        items = []
+        for text, name in texts:
+            try:
+                s1, e1 = mutators.function_body(text, self.addr)
+            except ValueError:
+                continue
+            body = mutators.allman(text[s1:e1]) if self.body0 == mutators.allman(self.body0) else text[s1:e1]
+            if text[:s1] + text[e1:] != outside or body == self.body0:
+                continue
+            if mutators.policy(body, self.body0)[0]:
+                self.log(f'   other start {name}: refused by the text rules')
+                continue
+            if self.checked and equiv.equivalent(self.body0, body)[0] is not True:
+                self.log(f'   other start {name}: not equivalent to the start')
+                continue
+            items.append((body, None, 'start', name))
+        out = []
+        for (body, _, _, name), text, v in (self.score(items) if items else []):
+            if 'error' in v:
+                continue
+            st = self.admit(body, text, v, None, f'other start: {name}')
+            self.seen.add(st.hash)
+            self.log(f'   other start {name}: {fmt(v)}')
+            out.append(st)
+        return out
+
     def run(self):
         t0 = time.time()
         self.deadline = t0 + self.seconds
@@ -428,6 +473,10 @@ class Search:
         self.log('   weights: ' + ' '.join(f'{n}={x:.2f}' for n, x in top))
         best = flagged = lowest = start
         self.seen.add(start.hash)
+        for st in self.other_starts():
+            if st.key < best.key and not st.flags:
+                best = st
+                self.write(st, start)
         while time.time() < self.deadline and not best.v.get('match'):
             beam = self.beam()
             if not beam:

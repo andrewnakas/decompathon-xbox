@@ -503,7 +503,8 @@ def cmd_search(a):
     from . import search
     only = set(a.only.split(',')) if a.only else None
     try:
-        s = search.Search(known(a.addr), a.start, a.time_limit, a.beam, a.seed, only)
+        s = search.Search(known(a.addr), a.start, a.time_limit, a.beam, a.seed, only, also=a.also or (),
+                          ancestors=a.ancestors)
     except ValueError as e:
         sys.exit(f'error: {e}')
     best = s.run()
@@ -619,6 +620,9 @@ def parser():
     q.add_argument('--beam', type=int, default=6, metavar='N')
     q.add_argument('--seed', type=int, default=0)
     q.add_argument('--only', help='comma-separated mutator names (workbench/mutators.py NAMES)')
+    q.add_argument('--also', nargs='+', metavar='FILE', help='more starting points (other drafts of the same unit)')
+    q.add_argument('--ancestors', type=int, default=4, metavar='N',
+                   help='also start from the N best variants of the function in the ledger (default 4)')
     q = sub.add_parser('search-all')
     q.add_argument('--list', required=True, metavar='FILE',
                    help='one function per line: ADDR [START_FILE]; # starts a comment')

@@ -106,7 +106,7 @@ ADDR is hex, with or without `0x`.
 | `triage [ADDR\|FILE...] [--owner P] [--limit N]` | `xbx triage --owner game` | the `diff` header of every unit of the non-matching tier (or of the addresses and unit files given), best first |
 | `idiom ADDR [FILE]` | `xbx idiom 00011070` | each instruction only retail has, looked up in matched functions of the same owner: read their source for the spelling |
 | `exemplars ADDR [FILE]` | `xbx exemplars 00011070` | matched functions whose retail code contains retail's sequence at each divergent region, and the nearest matched functions overall |
-| `search ADDR [--start F] [--time-limit S] [--beam N] [--seed K] [--only m1,m2]` | `xbx search 00011070 --time-limit 600` | beam search over the source rewrites; improvements are reduced to the hunks that matter and written to `<XBX_OUT>/<addr>/search/` |
+| `search ADDR [--start F] [--also F...] [--ancestors N] [--time-limit S] [--beam N] [--seed K] [--only m1,m2]` | `xbx search 00011070 --time-limit 600` | beam search over the source rewrites; improvements are reduced to the hunks that matter and written to `<XBX_OUT>/<addr>/search/` |
 | `search-all --list FILE [--budget S] [--workers N] [--wrap CMD]` | `xbx search-all --list park.txt --budget 300 --wrap 'memgate --need 1 --'` | one search per line of FILE (`ADDR [START_FILE]`), N at a time, then `<XBX_OUT>/search-all/summary.txt` (and `.json`): matches first, then by dist removed, with the best file and any hint that the difference is outside the body |
 | `mine --db DB [--db DB...] [--json OUT] [--top N]` | `xbx mine --db build/xbx/xbx.db` | every text in the ledgers paired with its nearest earlier text of the same function, each pair's change classified (statement order, declaration moved, compare flipped, local added or inlined, ...), the kinds ranked by the matches they came with, and the search mutators' success rates |
 | `callsites ADDR [--top N]`, `calls ADDR [FILE] [--window N]`, `frame ADDR [FILE]`, `blocks ADDR [FILE]` | `xbx calls 00011070` | retail's evidence outside the body: see [Strategies outside the body](#strategies-outside-the-body) |
@@ -199,6 +199,10 @@ therefore in that brace style: carry the change into the unit by hand.
   it shows to differ is refused (`refused as not equivalent` in the log).
   Loops are compared as opaque effects except short constant ones, which are
   unrolled. A body it cannot read is not checked.
+- The beam also starts from the files given with `--also` (other drafts of
+  the unit) and from the `--ancestors N` (default 4) best variants of the
+  function in the ledger that have a file, each kept only when the text
+  outside the body is the start's and it passes both checks above.
 - Mutators start from priors taken from `xbx mine` over the jsrf-decomp
   ledgers (statement order, declaration moves, compare flips and operand
   swaps came with the most matches on their own).
