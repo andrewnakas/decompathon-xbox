@@ -24,7 +24,7 @@ accepts (legal.py): no blocks, parentheses or locals that only steer.
 
 Each mutator is fn(body, cx) -> [(new_body, note, ())] like mutators.py's.
 """
-import re
+import collections, re
 
 from . import mutators as M
 
@@ -907,5 +907,470 @@ def if_to_switch(body, cx):
     return out
 
 
+# ------------------------------------------------------------------ library fills (memset / memcpy)
+
+FOR_COUNT = re.compile(r'^(?P<ind>\s*)for\s*\(\s*(?P<decl>(?:unsigned\s+)?(?:int|long|short)\s+)?(?P<i>[A-Za-z_]\w*)\s*=\s*0\s*;\s*'
+                       r'(?P=i)\s*(?:<|!=)\s*(?P<n>0[xX][0-9a-fA-F]+|\d+)\s*;\s*(?:(?P=i)\s*\+\+|\+\+\s*(?P=i))\s*\)\s*$')
+PLACE = r'[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*|\s*\[[^\[\]]+\])*'
+FILL_CALL = re.compile(r'^(?P<ind>\s*)(?P<fn>memset|memcpy)\s*\(\s*(?P<a>&?\s*' + PLACE + r')\s*,\s*(?P<b>&?\s*' + PLACE
+                       + r'|0)\s*,\s*(?P<size>[^;]+?)\s*\)\s*;\s*$')
+SCALARS = {'int', 'long', 'short', 'char', 'unsigned', 'signed', 'float', 'double', 'bool', '__int64', 'BYTE', 'WORD',
+           'DWORD', 'BOOL', 'UINT', 'ULONG', 'LONG', 'INT', 'FLOAT'}
+
+
+def arrays_of(cx):
+    """name -> (element type, dims) of the arrays the unit and its headers declare (equiv.array_table), cached on cx."""
+    if cx is None:
+        return {}
+    a = getattr(cx, 'arrays', None)
+    if a is None:
+        from . import equiv
+        ctx = getattr(cx, 'context', None)
+        a = equiv.array_table(getattr(ctx, 'text', '') or '')
+        try:
+            cx.arrays = a
+        except AttributeError:
+            pass
+    return a
+
+
+def _terminal(place):
+    names = re.findall(r'[A-Za-z_]\w*', re.sub(r'\[[^\[\]]*\]', '', place))
+    return names[-1] if names else None
+
+
+def _array_entry(cx, place):
+    """(element type, dims) of an array place by its last name; an indexed place gives its row."""
+    place = place.strip()
+    k = 0
+    while place.endswith(']'):
+        depth, j = 0, len(place) - 1
+        while j >= 0:
+            depth += place[j] == ']'
+            depth -= place[j] == '['
+            if depth == 0:
+                break
+            j -= 1
+        place, k = place[:j].rstrip(), k + 1
+    e = arrays_of(cx).get(_terminal(place) or '')
+    if not e or len(e[1]) <= k:
+        return None
+    return e[0], e[1][k:]
+
+
+def _scalar_type(t):
+    t = t.replace('const', '').strip()
+    return t.endswith('*') or all(w in SCALARS for w in t.split())
+
+
+def _num(text):
+    t = text.strip()
+    return int(t, 16) if t.lower().startswith('0x') else int(t) if t.isdigit() else None
+
+
+def _lit(n):
+    return f'0x{n:x}' if n >= 16 else str(n)
+
+
+def _counter_ok(m, i, close, var, declared_here):
+    """Whether removing a counted loop (lines i..close) loses no read of its counter: declared by the
+    loop and not named after it, or declared alone elsewhere and named nowhere else (the declaration
+    is then dropped too). Returns the line to drop (or None) and whether it is fine."""
+    rest = m.lines[:i] + m.lines[close + 1:]
+    named = [k for k, x in enumerate(m.lines) if (k < i or k > close) and M.mentions(M.code(x), var)]
+    if declared_here:
+        return None, not any(k > close for k in named)
+    if len(named) == 1:
+        d = M.declaration(m.lines[named[0]])
+        if d and d.group('name') == var and not d.group('init'):
+            return named[0], True
+    return None, not named and bool(rest)
+
+
+def _loop_body(m, i):
+    """(open, close, the one statement line) of the braced body of the loop at line i, or None."""
+    o = m.next_sig(i)
+    if o not in m.close:
+        return None
+    inner = [k for k in range(o + 1, m.close[o]) if M.code(m.lines[k]).strip()]
+    if len(inner) != 1:
+        return None
+    return o, m.close[o], inner[0]
+
+
+def _replace_loop(m, i, close, var, declared_here, new_lines):
+    drop, ok = _counter_ok(m, i, close, var, declared_here)
+    if not ok:
+        return None
+    new = m.lines[:i] + new_lines + m.lines[close + 1:]
+    if drop is not None:
+        del new[drop if drop < i else drop - (close + 1 - i) + len(new_lines)]
+    return '\n'.join(new)
+
+
+def _whole(cx, place, n):
+    """sizeof(place) when the declaration says place has n elements, else n * sizeof(place[0])."""
+    e = _array_entry(cx, place)
+    if e and e[1][0] == n:
+        return f'sizeof({place})'
+    return f'{_lit(n)} * sizeof({place}[0])'
+
+
+def _fill_extent(cx, a, size):
+    """(object, N) of memset/memcpy's first argument and size: N elements of the object, or None."""
+    a = a.strip()
+    addressed = a.startswith('&')
+    obj = a[1:].strip() if addressed else a
+    s = size.strip()
+    sz = re.fullmatch(r'sizeof\s*\(\s*(?P<x>[^()]+?)\s*\)|sizeof\s+(?P<y>' + PLACE + r')', s)
+    e = _array_entry(cx, obj)
+    if sz:
+        x = ' '.join((sz.group('x') or sz.group('y')).split())
+        if x == ' '.join(obj.split()) or re.sub(r'\[[^\[\]]*\]$', '', x) == re.sub(r'\[[^\[\]]*\]$', '', obj) and x.endswith(']') and obj.endswith(']'):
+            return (obj, e[1][0]) if e and e[1][0] else None
+        return None
+    g = re.fullmatch(r'(?P<n>0[xX][0-9a-fA-F]+|\d+)\s*\*\s*sizeof\s*\(\s*(?P<x>[^()]+?)\s*\[[^\[\]]+\]\s*\)', s) or \
+        re.fullmatch(r'sizeof\s*\(\s*(?P<x>[^()]+?)\s*\[[^\[\]]+\]\s*\)\s*\*\s*(?P<n>0[xX][0-9a-fA-F]+|\d+)', s)
+    if g and ' '.join(g.group('x').split()) == ' '.join(obj.split()):
+        return obj, _num(g.group('n'))
+    return None
+
+
+def zero_fill(body, cx):
+    """for (i = 0; i < N; i++) { a[i] = 0; }  <->  memset(a, 0, sizeof(a));   (or N * sizeof(a[0]) when the
+    declaration does not give N; a per-element memset for elements that are not scalars)."""
+    m, out = M.Model(body), []
+    u = M.unit(body)
+    for i, l in enumerate(m.lines):
+        f = FOR_COUNT.match(M.code(l).rstrip())
+        if not f:
+            continue
+        lb = _loop_body(m, i)
+        if not lb:
+            continue
+        var, n = f.group('i'), _num(f.group('n'))
+        g = re.match(r'^\s*(?P<a>' + PLACE + r')\s*\[\s*%s\s*\]\s*=\s*(?:0|0\.0f?|0\.f)\s*;\s*$' % re.escape(var), M.code(m.lines[lb[2]]))
+        if not g or M.mentions(g.group('a'), var):
+            continue
+        a = ' '.join(g.group('a').split())
+        new = _replace_loop(m, i, lb[1], var, bool(f.group('decl')), [f'{f.group("ind")}memset({a}, 0, {_whole(cx, a, n)});'])
+        if new:
+            out.append((new, f'zeroing loop at line {i} written as a memset', ()))
+    for i, l in enumerate(m.lines):
+        g = FILL_CALL.match(M.code(l))
+        if not g or g.group('fn') != 'memset' or g.group('b') != '0' or not m.starts_statement(i):
+            continue
+        ext = _fill_extent(cx, g.group('a'), g.group('size'))
+        if not ext:
+            continue
+        obj, n = ext
+        e = _array_entry(cx, obj)
+        if e and len(e[1]) > 1:
+            continue                    # rows: zero_rows
+        var = M.fresh(body, 'i')
+        ind = g.group('ind')
+        if e and _scalar_type(e[0]):
+            stmt = f'{obj}[{var}] = 0;'
+        else:
+            stmt = f'memset(&{obj}[{var}], 0, sizeof({obj}[{var}]));'
+        loop = [f'{ind}for (int {var} = 0; {var} < {_lit(n)}; {var}++)', f'{ind}{{', f'{ind}{u}{stmt}', f'{ind}}}']
+        out.append(('\n'.join(m.lines[:i] + loop + m.lines[i + 1:]), f'memset at line {i} written as a loop', ()))
+    return out
+
+
+def zero_rows(body, cx):
+    """for (j = 0; j < N; j++) { memset(a[j], 0, sizeof(a[j])); }  <->  memset(a, 0, sizeof(a));  (a 2-D array
+    of N rows by its declaration; the row size may be a literal when it is the row's bytes)."""
+    m, out = M.Model(body), []
+    u = M.unit(body)
+    for i, l in enumerate(m.lines):
+        f = FOR_COUNT.match(M.code(l).rstrip())
+        if not f:
+            continue
+        lb = _loop_body(m, i)
+        if not lb:
+            continue
+        var, n = f.group('i'), _num(f.group('n'))
+        g = FILL_CALL.match(M.code(m.lines[lb[2]]))
+        if not g or g.group('fn') != 'memset' or g.group('b') != '0':
+            continue
+        row = ' '.join(g.group('a').split())
+        r = re.fullmatch(r'(?P<a>.+?)\s*\[\s*%s\s*\]' % re.escape(var), row)
+        if not r or M.mentions(r.group('a'), var):
+            continue
+        a = r.group('a')
+        e = _array_entry(cx, a)
+        if not e or len(e[1]) < 2 or e[1][0] != n:
+            continue
+        new = _replace_loop(m, i, lb[1], var, bool(f.group('decl')), [f'{f.group("ind")}memset({a}, 0, sizeof({a}));'])
+        if new:
+            out.append((new, f'row loop at line {i} written as one memset', ()))
+    for i, l in enumerate(m.lines):
+        g = FILL_CALL.match(M.code(l))
+        if not g or g.group('fn') != 'memset' or g.group('b') != '0' or not m.starts_statement(i):
+            continue
+        ext = _fill_extent(cx, g.group('a'), g.group('size'))
+        if not ext:
+            continue
+        obj, n = ext
+        e = _array_entry(cx, obj)
+        if not e or len(e[1]) < 2:
+            continue
+        var = M.fresh(body, 'j')
+        ind = g.group('ind')
+        loop = [f'{ind}for (int {var} = 0; {var} < {_lit(n)}; {var}++)', f'{ind}{{',
+                f'{ind}{u}memset({obj}[{var}], 0, sizeof({obj}[{var}]));', f'{ind}}}']
+        out.append(('\n'.join(m.lines[:i] + loop + m.lines[i + 1:]), f'memset at line {i} written as a row loop', ()))
+    return out
+
+
+def _same_type(cx, a, b, body):
+    if cx is None:
+        return False
+    ta, tb = cx.etype(a, body), cx.etype(b, body)
+    return ta is not None and ' '.join(ta.split()) == ' '.join((tb or '').split())
+
+
+def copy_fill(body, cx):
+    """for (i = 0; i < N; i++) { d[i] = s[i]; }  <->  memcpy(d, s, sizeof(d));  and a struct copy
+    d = s;  <->  memcpy(&d, &s, sizeof(d));   (same element / struct types by the declarations)."""
+    m, out = M.Model(body), []
+    u = M.unit(body)
+    for i, l in enumerate(m.lines):
+        f = FOR_COUNT.match(M.code(l).rstrip())
+        if not f:
+            continue
+        lb = _loop_body(m, i)
+        if not lb:
+            continue
+        var, n = f.group('i'), _num(f.group('n'))
+        g = re.match(r'^\s*(?P<d>' + PLACE + r')\s*\[\s*%s\s*\]\s*=\s*(?P<s>' % re.escape(var) + PLACE
+                     + r')\s*\[\s*%s\s*\]\s*;\s*$' % re.escape(var), M.code(m.lines[lb[2]]))
+        if not g or M.mentions(g.group('d'), var) or M.mentions(g.group('s'), var):
+            continue
+        d, s = ' '.join(g.group('d').split()), ' '.join(g.group('s').split())
+        if not _same_type(cx, f'{d}[0]', f'{s}[0]', body):
+            continue
+        new = _replace_loop(m, i, lb[1], var, bool(f.group('decl')), [f'{f.group("ind")}memcpy({d}, {s}, {_whole(cx, d, n)});'])
+        if new:
+            out.append((new, f'copy loop at line {i} written as a memcpy', ()))
+    for i, l in enumerate(m.lines):
+        c = M.code(l)
+        if not m.starts_statement(i):
+            continue
+        g = FILL_CALL.match(c)
+        if g and g.group('fn') == 'memcpy' and g.group('b') != '0':
+            a, b = ' '.join(g.group('a').split()), ' '.join(g.group('b').split())
+            ind = g.group('ind')
+            if a.startswith('&') and b.startswith('&'):
+                d, s = a[1:].strip(), b[1:].strip()
+                if re.fullmatch(r'sizeof\s*\(\s*%s\s*\)|sizeof\s+%s' % (re.escape(d), re.escape(d)), g.group('size').strip()) \
+                        and _same_type(cx, d, s, body) and not _array_entry(cx, d):
+                    out.append(('\n'.join(m.lines[:i] + [f'{ind}{d} = {s};'] + m.lines[i + 1:]),
+                                f'memcpy at line {i} written as a struct copy', ()))
+                continue
+            ext = _fill_extent(cx, a, g.group('size'))
+            if not ext or not _same_type(cx, f'{a}[0]', f'{b}[0]', body):
+                continue
+            obj, n = ext
+            var = M.fresh(body, 'i')
+            loop = [f'{ind}for (int {var} = 0; {var} < {_lit(n)}; {var}++)', f'{ind}{{', f'{ind}{u}{a}[{var}] = {b}[{var}];', f'{ind}}}']
+            out.append(('\n'.join(m.lines[:i] + loop + m.lines[i + 1:]), f'memcpy at line {i} written as a copy loop', ()))
+            continue
+        g = re.match(r'^(?P<ind>\s*)(?P<d>' + PLACE + r')\s*=\s*(?P<s>' + PLACE + r')\s*;\s*$', c)
+        if not g or not cx:
+            continue
+        d, s = ' '.join(g.group('d').split()), ' '.join(g.group('s').split())
+        t = cx.etype(d, body)
+        if not t or _scalar_type(t) or not _same_type(cx, d, s, body) or _array_entry(cx, d) or d == s:
+            continue
+        out.append(('\n'.join(m.lines[:i] + [f'{g.group("ind")}memcpy(&{d}, &{s}, sizeof({d}));'] + m.lines[i + 1:]),
+                    f'struct copy at line {i} written as a memcpy', ()))
+    return out
+
+
+# ------------------------------------------------------------------ else-if chains
+
+def else_if_chain(body, cx):
+    """if (a) {A} else { if (b) {B} else {C} }  <->  if (a) {A} else if (b) {B} else {C}
+    (an else whose block holds one if statement, and back)."""
+    m, out = M.Model(body), []
+    u = M.unit(body)
+    for i, l in enumerate(m.lines):
+        c = M.code(l).strip()
+        if c == 'else':
+            o = m.next_sig(i)
+            if o not in m.close:
+                continue
+            sts = m.statements(o)
+            if len(sts) != 1 or not M.code(m.lines[sts[0][0]]).strip().startswith('if'):
+                continue
+            s, e = sts[0]
+            if [k for k in range(o + 1, m.close[o]) if M.code(m.lines[k]).strip() and not s <= k <= e]:
+                continue
+            ind = M.indent(l)
+            inner = [x[len(u):] if x.startswith(ind + u) else x for x in m.lines[s:e + 1]]
+            inner[0] = ind + 'else ' + inner[0].strip()
+            new = m.lines[:i] + inner + m.lines[m.close[o] + 1:]
+            out.append(('\n'.join(new), f'else at line {i} joined with its if', ()))
+        elif re.match(r'else\s+if\b', c):
+            # the rest of the chain from this else-if goes into a block of a plain else
+            op = m.opener[i]
+            chain = next(((s, e) for s, e in m.statements(op) if s < i <= e), None)
+            if not chain:
+                continue
+            ind = M.indent(l)
+            rest = m.lines[i:chain[1] + 1]
+            rest[0] = ind + rest[0].strip()[len('else'):].strip()
+            block = [ind + 'else', ind + '{'] + [u + x if x.strip() else x for x in rest] + [ind + '}']
+            new = m.lines[:i] + block + m.lines[chain[1] + 1:]
+            out.append(('\n'.join(new), f'else-if at line {i} nested in an else', ()))
+    return out
+
+
+# ------------------------------------------------------------------ sign-bit tests
+
+SIGN_PLACE = r'[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*|\s*\[[^\[\]]+\])*'
+OPERAND_END = r'(?=\s*(?:\)|&&|\|\||$))'
+OPERAND_START = r'(?:(?<=\()|(?<=&&)|(?<=\|\|)|^)\s*'
+
+
+def _signed(cx, x, body):
+    if cx is None:
+        return False
+    t = cx.etype(x, body)
+    return t is not None and ' '.join(t.split()) in ('int', 'long', 'signed int', 'signed long', 'signed', 'INT', 'LONG')
+
+
+def sign_test(body, cx):
+    """In a condition, x < 0  <->  x & 0x80000000  and  x >= 0  <->  !(x & 0x80000000)   (x a signed 32-bit
+    int or long by its declaration: the two test the same bit)."""
+    m, out = M.Model(body), []
+    forms = [(r'(?P<x>' + SIGN_PLACE + r')\s*<\s*0\b', lambda x, whole: f'{x} & 0x80000000'),
+             (r'(?P<x>' + SIGN_PLACE + r')\s*>=\s*0\b', lambda x, whole: f'!({x} & 0x80000000)'),
+             (r'!\s*\(\s*(?P<x>' + SIGN_PLACE + r')\s*&\s*0[xX]80000000[uU]?\s*\)', lambda x, whole: f'{x} >= 0'),
+             (r'\(\s*(?P<x>' + SIGN_PLACE + r')\s*&\s*0[xX]80000000[uU]?\s*\)', lambda x, whole: f'{x} < 0'),
+             (r'(?P<x>' + SIGN_PLACE + r')\s*&\s*0[xX]80000000[uU]?', lambda x, whole: f'{x} < 0')]
+    for i, l in enumerate(m.lines):
+        h = IF_HEAD.match(M.code(l))
+        if not h:
+            continue
+        cond = h.group('cond')
+        start = h.start('cond')
+        for pat, make in forms:
+            for g in re.finditer(OPERAND_START + pat + OPERAND_END, cond):
+                x = ' '.join(g.group('x').split())
+                if not _signed(cx, x, body):
+                    continue
+                if not pat.startswith('!') and g.start() > 0 and cond[:g.start()].rstrip().endswith('!') and '<' not in pat:
+                    continue
+                lead = len(g.group(0)) - len(g.group(0).lstrip())
+                a, b = start + g.start() + lead, start + g.end()
+                rep = make(x, False)
+                new_l = l[:a] + rep + l[b:]
+                new = m.lines[:i] + [new_l] + m.lines[i + 1:]
+                out.append(('\n'.join(new), f'line {i}: {g.group(0).strip()} -> {rep}', ()))
+    return out
+
+
+# ------------------------------------------------------------------ found flag
+
+def found_flag(body, cx):
+    """Tails duplicated in some arms of an if  <->  a flag set in those arms and one shared tail:
+    if (a) {A T} else if (b) {B T} else {C}  ->  int found = 0; if (a) {A found = 1;} ... if (found) {T}
+    and back (the flag assigned 0 right before, 1 as the last statement of some arms, tested once
+    right after, named nowhere else)."""
+    m, out = M.Model(body), []
+    u = M.unit(body)
+    for op in m.blocks():
+        sts = m.statements(op)
+        for k, (s, e) in enumerate(sts):
+            if not M.code(m.lines[s]).strip().startswith('if'):
+                continue
+            a = M._arms(m, s, e)
+            if not a:
+                continue
+            arms = a[0]
+            # forward: a tail shared by a proper subset of the arms (or all arms of an if without else)
+            tails = []
+            for o, c in arms:
+                st = m.statements(o)
+                tails.append(M.code(m.text(*st[-1])).strip() if st else None)
+            groups = collections.Counter(t for t in tails if t)
+            for t, cnt in groups.items():
+                if cnt == len(arms) and a[1]:
+                    continue            # every arm: tail_out_of_arms
+                if cnt < 2 and not (cnt == 1 and len(arms) == 1):
+                    continue
+                if re.search(r'\b(case|default)\b', t) or any(M.declaration(x) for x in t.split('\n')):
+                    continue
+                own = {d.group('name') for (o, c), tt in zip(arms, tails) if tt == t
+                       for d in (M.declaration(x) for x in m.lines[o + 1:c]) if d}
+                if any(M.mentions(t, n) for n in own):
+                    continue            # the tail reads a local of its arm
+                if op != -1 and M.code(m.lines[m.prev_sig(op)]).strip().startswith('switch'):
+                    continue            # a declaration a case label would jump over
+                flag = M.fresh(body, 'found')
+                ind = M.indent(m.lines[s])
+                new = m.lines[:]
+                ts, te = next(m.statements(o)[-1] for (o, _), tt in zip(arms, tails) if tt == t)
+                aind = M.indent(m.lines[ts])
+                tail_lines = [x[len(aind):] if x.startswith(aind) else x.strip() for x in m.lines[ts:te + 1]]
+                new[e + 1:e + 1] = [ind + f'if ({flag})', ind + '{'] + [ind + u + x if x.strip() else x
+                                                                         for x in tail_lines] + [ind + '}']
+                for (o, c), tt in sorted(zip(arms, tails), key=lambda x: -x[0][0]):
+                    if tt == t:
+                        ts, te = m.statements(o)[-1]
+                        new[ts:te + 1] = [M.indent(m.lines[ts]) + f'{flag} = 1;']
+                new[s:s] = [ind + f'int {flag} = 0;']
+                out.append(('\n'.join(new), f'tail of the arms of line {s} behind a flag {flag}', ()))
+            # back: F = 0; if ... { ... F = 1; } ... if (F) { T }
+            if k == 0 or k + 1 >= len(sts):
+                continue
+            ps, pe = sts[k - 1]
+            ns, ne = sts[k + 1]
+            init = re.match(r'^\s*(?:(?:int|bool|char|long|BOOL)\s+)?(?P<f>[A-Za-z_]\w*)\s*=\s*(?:0|false)\s*;\s*$', M.code(m.lines[ps]))
+            test = re.match(r'^\s*if\s*\(\s*(?P<f>[A-Za-z_]\w*)\s*\)\s*$', M.code(m.lines[ns]))
+            if ps != pe or not init or not test or init.group('f') != test.group('f'):
+                continue
+            flag = init.group('f')
+            ta = M._arms(m, ns, ne)
+            if not ta or ta[1] or len(ta[0]) != 1:
+                continue
+            to, tc = ta[0][0]
+            tail = m.lines[to + 1:tc]
+            others = [x for n, x in enumerate(m.lines) if not (ps <= n <= ne) and M.mentions(M.code(x), flag)]
+            declared_alone = re.match(r'^\s*(?:int|bool|char|long|BOOL)\s+', M.code(m.lines[ps])) is not None
+            if declared_alone and others:
+                continue
+            if not declared_alone and (len(others) != 1 or not M.declaration(others[0])
+                                      or M.declaration(others[0]).group('init')):
+                continue
+            sets = [n for n in range(s, e + 1) if M.mentions(M.code(m.lines[n]), flag)]
+            ok = True
+            for n in sets:
+                if not re.match(r'^\s*%s\s*=\s*(?:1|true)\s*;\s*$' % re.escape(flag), M.code(m.lines[n])):
+                    ok = False
+                    break
+                if not any(m.statements(o) and m.statements(o)[-1] == (n, n) for o, _ in arms):
+                    ok = False
+                    break
+            if not ok or not sets:
+                continue
+            tind = M.indent(tail[0]) if tail else ''
+            new = m.lines[:]
+            del new[ns:ne + 1]
+            for n in sorted(sets, reverse=True):
+                aind = M.indent(m.lines[n])
+                new[n:n + 1] = [aind + x[len(tind):] if x.startswith(tind) else aind + x.strip() for x in tail if x.strip()]
+            del new[ps]
+            if not declared_alone:
+                dl = next(n for n, x in enumerate(m.lines) if not (ps <= n <= ne) and M.mentions(M.code(x), flag))
+                del new[dl if dl < ps else dl - 1]
+            out.append(('\n'.join(new), f'flag {flag} at line {ps} replaced by its tail in the arms', ()))
+    return out
+
+
 LEVERS = [split_expr, merge_expr, fold_init, swap_operands, swap_stores, else_unwrap, else_wrap, return_chain, tail_into_arms,
-          tail_out_of_arms, mask_split, case_order, unroll, post_increment, signedness, decl_order, if_to_switch]
+          tail_out_of_arms, mask_split, case_order, unroll, post_increment, signedness, decl_order, if_to_switch,
+          zero_fill, zero_rows, copy_fill, else_if_chain, sign_test, found_flag]

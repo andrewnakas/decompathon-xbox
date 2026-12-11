@@ -16,7 +16,8 @@ writes again. These are the rulings of a project that bans steering code
   `T *q = p;`), and is read in one place only; a new local that copies a
   bare variable is refused however often it is read;
 - nothing dropped: every function the start calls is still called, and
-  every member, element or global the start stores to is still stored to;
+  every member, element or global the start stores to is still stored to
+  (memset/memcpy count as stores to what they fill, not as calls);
 - nothing duplicated in sequence: no statement written twice in a row where
   the start does not;
 - no new statement that only reads (`x;`, `p->f;`, `(void)x;`) and no
@@ -209,11 +210,21 @@ CALLED = re.compile(r'([A-Za-z_]\w*)\s*\(')
 STORE = re.compile(r'(?:(?:->|\.)\s*([A-Za-z_]\w*)|([A-Za-z_]\w*))\s*(?:\[[^\]]*\]\s*)*(?:(?:<<|>>|[-+*/%&|^])?=(?!=)|\+\+|--)')
 
 
+FILLS = ('memset', 'memcpy')
+FILL_TARGET = re.compile(r'\b(?:memset|memcpy)\s*\(\s*&?\s*([A-Za-z_][\w\s\.\->]*?)\s*(?:\[[^\]]*\]\s*)*,')
+
+
 def _effects(body):
+    """(functions called, names stored to). memset and memcpy are not counted as calls but as stores
+    to the place they fill: a loop over the same elements may take their place (equiv checks it)."""
     c = _code(body)
-    calls = {m.group(1) for m in CALLED.finditer(c)} - mine.NOT_TYPES - TYPE_WORDS - KEYWORD_HEADS
+    calls = {m.group(1) for m in CALLED.finditer(c)} - mine.NOT_TYPES - TYPE_WORDS - KEYWORD_HEADS - set(FILLS)
     locs = set(_locals(body))
     stores = set()
+    for m in FILL_TARGET.finditer(c):
+        name = re.findall(r'[A-Za-z_]\w*', m.group(1))[-1]
+        if not (name in locs and re.fullmatch(r'[A-Za-z_]\w*', m.group(1).strip())):
+            stores.add(name)
     for m in STORE.finditer(c):
         name = m.group(1) or m.group(2)
         if m.group(2) and name in locs:

@@ -368,3 +368,139 @@ def test_equiv_reads_operator_functions():
     other = body.replace('0x6c', '0x70')
     same, why = equiv.equivalent(body, other)
     assert same is False and 'operator new' in why
+
+
+# ------------------------------------------------------------------ the lanes' hand levers: fills, sign tests, chains, flags
+
+class Arrays(Cx):
+    """Cx with the arrays a declaration text gives (what arrays_of reads from the unit's context)."""
+    def __init__(self, types, decls):
+        super().__init__(types)
+        self.arrays = equiv.array_table(decls)
+
+
+DECLS = 'struct Scene { int cells[16]; unsigned char rows[4][0x14]; Item items[12]; float v[3]; };'
+
+
+def facts(cx):
+    return equiv.Facts(getattr(cx, 'arrays', {}), lambda t: cx.etype(t, ''))
+
+
+def test_array_table_reads_members_locals_and_leaves_out_parameters_and_clashes():
+    t = equiv.array_table('struct A { int cells[16]; char m[4][0x14]; Foo *ptrs[2]; int both[3]; };\n'
+                          'void f(int param[4]);\nextern Rec table[];\nstruct B { int *both; };\n')
+    assert t['cells'] == ('int', (16,)) and t['m'] == ('char', (4, 20)) and t['ptrs'] == ('Foo *', (2,))
+    assert t['table'] == ('Rec', (None,))
+    assert 'param' not in t and 'both' not in t
+
+
+def test_zero_fill_loop_and_memset_both_ways_and_equivalent():
+    cx = Arrays({'p->cells[0]': 'int'}, DECLS)
+    loop = '\n    int i;\n    for (i = 0; i < 16; i++)\n    {\n        p->cells[i] = 0;\n    }\n    f();\n'
+    out = bodies(levers.zero_fill, loop, cx)
+    assert out == ['\n    memset(p->cells, 0, sizeof(p->cells));\n    f();\n']      # the counter's lone declaration goes too
+    assert equiv.equivalent(loop, out[0], facts=facts(cx))[0] is True
+    assert legal.legal(out[0], loop) is None
+    back = bodies(levers.zero_fill, out[0], cx)
+    assert back and 'p->cells[i] = 0;' in back[0] and 'i < 0x10' in back[0]
+    assert equiv.equivalent(out[0], back[0], facts=facts(cx))[0] is True
+    # elements that are not scalars: a memset per element
+    per = bodies(levers.zero_fill, '\n    memset(p->items, 0, sizeof(p->items));\n', cx)
+    assert per and 'memset(&p->items[i], 0, sizeof(p->items[i]));' in per[0]
+    assert equiv.equivalent('\n    memset(p->items, 0, sizeof(p->items));\n', per[0], facts=facts(cx))[0] is True
+
+
+def test_zero_fill_without_the_declaration_spells_the_count_and_equiv_refuses_a_short_fill():
+    cx = Arrays({}, '')
+    loop = '\n    for (int i = 0; i < 9; i++)\n    {\n        buf[i] = 0;\n    }\n'
+    out = bodies(levers.zero_fill, loop, cx)
+    assert out == ['\n    memset(buf, 0, 9 * sizeof(buf[0]));\n']
+    assert equiv.equivalent(loop, out[0])[0] is True
+    assert equiv.equivalent(loop, '\n    memset(buf, 0, 8 * sizeof(buf[0]));\n')[0] is False
+    # sizeof a pointer is not the array's: not read as a fill without the declaration
+    assert equiv.equivalent(loop, '\n    memset(buf, 0, sizeof(buf));\n')[0] is not True
+    # the counter read after the loop keeps the loop
+    assert not bodies(levers.zero_fill, '\n    int i;\n    for (i = 0; i < 4; i++)\n    {\n        a[i] = 0;\n    }\n    g(i);\n', cx)
+
+
+def test_zero_rows_per_row_memset_and_one_memset_of_the_2d_array():
+    cx = Arrays({}, DECLS)
+    rows = '\n    for (int j = 0; j < 4; j++)\n    {\n        memset(p->rows[j], 0, 0x14);\n    }\n'
+    out = bodies(levers.zero_rows, rows, cx)
+    assert out == ['\n    memset(p->rows, 0, sizeof(p->rows));\n']
+    assert equiv.equivalent(rows, out[0], facts=facts(cx))[0] is True
+    back = bodies(levers.zero_rows, out[0], cx)
+    assert back and 'memset(p->rows[j], 0, sizeof(p->rows[j]));' in back[0]
+    assert equiv.equivalent(out[0], back[0], facts=facts(cx))[0] is True
+    # a row only partly cleared is not the whole array
+    assert equiv.equivalent(rows.replace('0x14', '0x13'), out[0], facts=facts(cx))[0] is False
+
+
+def test_copy_fill_loop_memcpy_and_struct_copy():
+    cx = Arrays({'p->v[0]': 'float', 'q->v[0]': 'float', 'a': 'Vector3', 'b': 'Vector3', 'n[0]': 'short'}, DECLS)
+    body = '\n    for (int k = 0; k < 3; k++)\n    {\n        p->v[k] = q->v[k];\n    }\n    a = b;\n'
+    out = bodies(levers.copy_fill, body, cx)
+    assert '\n    memcpy(p->v, q->v, sizeof(p->v));\n    a = b;\n' in out
+    assert any('memcpy(&a, &b, sizeof(a));' in b for b in out)
+    assert all(equiv.equivalent(body, b, facts=facts(cx))[0] is True for b in out)
+    back = bodies(levers.copy_fill, '\n    memcpy(p->v, q->v, sizeof(p->v));\n    memcpy(&a, &b, sizeof(a));\n', cx)
+    assert any('p->v[i] = q->v[i];' in b for b in back) and any('    a = b;' in b for b in back)
+    # another element type converts: not a copy of the bytes
+    assert not bodies(levers.copy_fill, '\n    for (int k = 0; k < 3; k++)\n    {\n        p->v[k] = n[k];\n    }\n', cx)
+    assert equiv.equivalent('\n    a = b;\n', '\n    memcpy(&a, &b, sizeof(a));\n')[0] is not True   # types unknown
+
+
+def test_split_expr_gives_the_multiply_and_add_forms():
+    cx = Cx({'a': 'int', 'b': 'int', 'x': 'int', 'c': 'int'})
+    out = bodies(levers.split_expr, '\n    a = b * 12;\n', cx)
+    assert '\n    a = b;\n    a *= 12;\n' in out
+    out = bodies(levers.split_expr, '\n    x = a * 12 + c;\n', cx)
+    assert '\n    x = a * 12;\n    x += c;\n' in out
+    assert equiv.equivalent('\n    x = a * 12 + c;\n', '\n    x = a * 12;\n    x += c;\n')[0] is True
+    assert bodies(levers.merge_expr, '\n    x = a * 12;\n    x += c;\n') == ['\n    x = a * 12 + c;\n']
+
+
+def test_else_if_chain_both_ways():
+    nested = ('\n    if (a)\n    {\n        f();\n    }\n    else\n    {\n        if (b)\n        {\n            g();\n        }\n'
+              '        else\n        {\n            h();\n        }\n    }\n')
+    chain = '\n    if (a)\n    {\n        f();\n    }\n    else if (b)\n    {\n        g();\n    }\n    else\n    {\n        h();\n    }\n'
+    assert bodies(levers.else_if_chain, nested) == [chain]
+    assert nested in bodies(levers.else_if_chain, chain)
+    assert equiv.equivalent(nested, chain)[0] is True
+    # an else block with more than the if is left alone
+    assert not bodies(levers.else_if_chain, nested.replace('        if (b)', '        k();\n        if (b)'))
+
+
+def test_sign_test_only_on_signed_ints_and_in_conditions():
+    cx = Cx({'x': 'int', 'u': 'unsigned int', 'p->flags': 'long'})
+    body = '\n    if (x < 0 && y)\n    {\n        f();\n    }\n    if (u < 0)\n    {\n        g();\n    }\n    r = x < 0;\n'
+    out = bodies(levers.sign_test, body, cx)
+    assert out == ['\n    if (x & 0x80000000 && y)\n    {\n        f();\n    }\n    if (u < 0)\n    {\n        g();\n    }\n    r = x < 0;\n']
+    assert equiv.equivalent(body, out[0], facts=facts(cx))[0] is True
+    assert equiv.equivalent(body, out[0])[0] is False            # without the types it is not read
+    back = bodies(levers.sign_test, '\n    if (!(p->flags & 0x80000000))\n    {\n        f();\n    }\n', cx)
+    assert '\n    if (p->flags >= 0)\n    {\n        f();\n    }\n' in back
+    # an unsigned value: the mask is not a sign test
+    assert equiv.equivalent('\n    if (u & 0x80000000)\n        g();\n', '\n    if (u < 0)\n        g();\n', facts=facts(cx))[0] is False
+
+
+def test_found_flag_both_ways():
+    dup = ('\n    if (a)\n    {\n        f();\n        t(1);\n    }\n    else if (b)\n    {\n        g();\n        t(1);\n    }\n'
+           '    else\n    {\n        h();\n    }\n    return 0;\n')
+    out = bodies(levers.found_flag, dup)
+    assert len(out) == 1
+    flag = out[0]
+    assert 'int found = 0;' in flag and flag.count('found = 1;') == 2 and flag.count('t(1);') == 1 and 'if (found)' in flag
+    assert equiv.equivalent(dup, flag)[0] is True
+    assert dup in bodies(levers.found_flag, flag)
+    # every arm ending the same is tail_out_of_arms' work, not a flag
+    assert not bodies(levers.found_flag, dup.replace('        h();\n', '        h();\n        t(1);\n'))
+
+
+def test_found_flag_inside_a_loop_and_not_past_a_local_of_its_arm():
+    body = ('\n    for (i = 0; i < n; i++)\n    {\n        if (k == 3)\n        {\n            if (a[i] == 0 || a[i] == 1)\n'
+            '            {\n                a[i] = 5;\n                f(i);\n            }\n        }\n        g();\n    }\n')
+    out = bodies(levers.found_flag, body)
+    assert out and all(equiv.equivalent(body, b)[0] is True for b in out)   # the dead flag does not split paths
+    local = '\n    if (c)\n    {\n        T *t = get();\n        use(t);\n    }\n'
+    assert not bodies(levers.found_flag, local)

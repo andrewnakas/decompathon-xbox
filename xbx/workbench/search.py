@@ -104,6 +104,8 @@ class Search:
         self.body0 = mutators.body_of(self.text0, addr)       # ValueError when the unit has no func_XXXXXXXX
         folders = [os.path.dirname(os.path.abspath(path))] + scorer.unit_dirs(self.project) + list(self.project.includes)
         self.cx = mutators.Ctx(addr, self.text0, seed, folders)
+        # what equiv may know of the unit's types: arrays (memset/memcpy extents) and declared types (sign tests)
+        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0))
         self.mutators = [m for m in mutators.ALL + levers.LEVERS if not only or m.__name__ in only]
         self.out = os.path.join(self.project.workdir(addr), 'search')
         os.makedirs(self.out, exist_ok=True)
@@ -130,6 +132,7 @@ class Search:
         text = mutators.splice(self.text0, self.addr, body)
         need = [n for n in mutators.HELPERS
                 if f'{n}_{self.addr:08x}(' in body and f'{n}_{self.addr:08x}(' not in self.text0]
+        need += [n for n in mutators.DECLARATIONS if re.search(r'\b%s\s*\(' % n, body) and not mutators.declares(self.cx, n)]
         return mutators.with_helpers(text, self.addr, need)
 
     def tags(self, st):
@@ -348,7 +351,7 @@ class Search:
                 continue
             self.seen.add(h)
             if self.checked:
-                same, why = equiv.equivalent(self.body0, body)
+                same, why = equiv.equivalent(self.body0, body, facts=self.facts)
                 if same is not True:
                     self.refused[name] += 1
                     continue
@@ -395,7 +398,7 @@ class Search:
                 body = '\n'.join(b)
                 if mutators.policy(body, self.body0)[0]:
                     continue
-                if self.checked and equiv.equivalent(self.body0, body)[0] is not True:
+                if self.checked and equiv.equivalent(self.body0, body, facts=self.facts)[0] is not True:
                     continue
                 self.seen.add(scorer.digest(self.full(body)))
                 what = ', '.join(f'{i1}-{i2}' for _, i1, i2, _, _ in sel)
@@ -490,7 +493,7 @@ class Search:
             if mutators.policy(body, self.body0)[0]:
                 self.log(f'   other start {name}: refused by the text rules')
                 continue
-            if self.checked and equiv.equivalent(self.body0, body)[0] is not True:
+            if self.checked and equiv.equivalent(self.body0, body, facts=self.facts)[0] is not True:
                 self.log(f'   other start {name}: not equivalent to the start')
                 continue
             items.append((body, None, 'start', name))
@@ -522,7 +525,7 @@ class Search:
             return start
         self.w = self.weights(start)
         try:
-            equiv.summary(self.body0)
+            equiv.summary(self.body0, facts=self.facts)
         except Exception as e:  # noqa: BLE001
             self.checked = False
             self.log(f'   the equivalence check cannot read the start ({type(e).__name__} {str(e)[:80]}): '

@@ -126,10 +126,10 @@ def test_search_reaches_a_match_two_rewrites_away_and_writes_it(bench):
 
 def test_a_match_the_equivalence_check_could_not_read_is_unchecked(bench, monkeypatch):
     real = search.equiv.summary
-    def summary(body, types=()):
+    def summary(body, types=(), facts=None):
         if body == bench.start:
             raise search.equiv.Unsupported("trailing ['new', '(', '0x6c']")
-        return real(body, types)
+        return real(body, types, facts)
     monkeypatch.setattr(search.equiv, 'summary', summary)
     lines = []
     s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
@@ -237,10 +237,10 @@ def test_the_time_limit_is_checked_between_the_candidates_of_a_round(bench, cloc
     checks = []
     real = search.equiv.equivalent
 
-    def equivalent(a, b):                        # a slow equivalence check, as on a long body
+    def equivalent(a, b, facts=None):            # a slow equivalence check, as on a long body
         checks.append(b)
         clock[0] += 30
-        return real(a, b)
+        return real(a, b, facts=facts)
     monkeypatch.setattr(search.equiv, 'equivalent', equivalent)
     s = search.Search(ADDR, seconds=100, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
                       log=lambda l: None)

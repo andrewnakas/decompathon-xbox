@@ -39,6 +39,20 @@ HELPERS = {
 }
 
 
+# library functions a mutator may call (the fill levers): declared before the function when the unit does not
+DECLARATIONS = {
+    'memset': 'extern "C" void *memset(void *destination, int value, unsigned int size);\n',
+    'memcpy': 'extern "C" void *memcpy(void *destination, const void *source, unsigned int size);\n',
+}
+
+
+def declares(cx, name):
+    """Whether the unit (or a header it includes) declares the library function name."""
+    text = getattr(getattr(cx, 'context', None), 'text', '') or ''
+    return re.search(r'\b%s\s*\(\s*(?:void|const|unsigned|int|char)\b' % name, text) is not None or \
+        re.search(r'#\s*include\s*[<"](?:string|memory)\.h[>"]', text) is not None
+
+
 def function_body(text, addr):
     """(start, end): text[start:end] is the body of the function named func_XXXXXXXX."""
     return permute.function_body(text, addr)
@@ -60,7 +74,8 @@ def with_helpers(text, addr, names):
     if not names:
         return text
     at = permute.function_span(text, addr)['head']
-    return text[:at] + ''.join(HELPERS[n].format(va=f'{addr:08x}') + '\n' for n in names) + text[at:]
+    return text[:at] + ''.join(DECLARATIONS[n] if n in DECLARATIONS else HELPERS[n].format(va=f'{addr:08x}') + '\n'
+                               for n in names) + text[at:]
 
 
 class Ctx:

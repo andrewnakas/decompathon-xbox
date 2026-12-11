@@ -184,8 +184,38 @@ therefore in that brace style: carry the change into the unit by hand.
   levers of `levers.py` (`split_expr`, `merge_expr`, `fold_init`,
   `swap_operands`, `swap_stores`, `else_unwrap`, `else_wrap`, `return_chain`,
   `tail_into_arms`, `tail_out_of_arms`, `mask_split`, `case_order`, `unroll`,
-  `post_increment`, `signedness`, `decl_order`, `if_to_switch`). `--only`
-  restricts the search to the mutators named.
+  `post_increment`, `signedness`, `decl_order`, `if_to_switch`, and the
+  hand levers below). `--only` restricts the search to the mutators named.
+- The hand levers the jsrf-decomp lanes found, each both ways and each read
+  by `equiv.py`:
+  - `zero_fill`: a zeroing `for` over an array <-> `memset(a, 0, sizeof(a))`
+    (`N * sizeof(a[0])` when no declaration gives N; a per-element memset for
+    elements that are not scalars). The loop counts as one more memory
+    reference than the memset, which flips the base/index order of later
+    `[base+index]` operands in some functions (jsrf 121980, 45B70).
+  - `zero_rows`: `for (j...) memset(a[j], 0, sizeof(a[j]));` <-> one memset
+    of the whole 2-D array (the row size may be its byte count).
+  - `copy_fill`: a copy loop `d[i] = s[i]` <-> `memcpy(d, s, sizeof(d))`, and
+    a struct copy `d = s;` <-> `memcpy(&d, &s, sizeof(d))` (same types).
+  - `split_expr` / `merge_expr` (above) give `a = b * k;` <-> `a = b; a *= k;`
+    and `x = a * k + c;` <-> `x = a * k; x += c;`.
+  - `else_wrap` / `else_unwrap` (above): the code after an `if` that returns
+    in an `else`, and back; `else_if_chain`: `else { if ... }` <-> `else if`.
+  - `sign_test`: in a condition, `x < 0` <-> `x & 0x80000000` and `x >= 0`
+    <-> `!(x & 0x80000000)`, only where x is a signed 32-bit int or long by
+    its declaration (the `& 0x80000000` form gives `test; js/jns` where the
+    compare gave `cmp; jl/jge` against a zero register).
+  - `found_flag`: a tail repeated at the end of some arms of an if <-> a flag
+    set in those arms and one `if (found) { tail }` after it.
+  For these, `equiv.py` reads memset/memcpy whose extent the text tells, a
+  counted fill or copy loop and a run of element stores `a[0] = 0; ...` as
+  one form, resolves a whole-array `sizeof` from the unit's declarations
+  (`equiv.array_table`), and reads `x & 0x80000000` as `x < 0` in a
+  condition when the declared type of x is a signed 32-bit integer
+  (`equiv.Facts`, which the search builds from the unit and its headers). A
+  memset/memcpy counts for `legal.py` as a store to what it fills, and the
+  search declares `memset`/`memcpy` before the function when the unit does
+  not.
 - Each candidate must pass two checks before it is compiled. `legal.py`
   refuses what review would refuse when the candidate has more of it than the
   start: `goto`, `volatile`, inline asm, `naked`, `noinline`, `#pragma`,
