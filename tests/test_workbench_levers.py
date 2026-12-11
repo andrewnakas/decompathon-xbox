@@ -331,3 +331,11 @@ def test_equiv_accepts_a_call_argument_hoisted_into_a_local():
     start = "\n    value = f(value, g(size, 1.0f), 0.5f);\n"
     hoisted = "\n    float target = g(size, 1.0f);\n    value = f(value, target, 0.5f);\n"
     assert equiv.equivalent(start, hoisted)[0] is True
+
+
+def test_negation_needs_no_parentheses_and_reads_arrows():
+    from xbx.workbench.permute_lib import _negate
+    assert _negate('((T *)o)->f(x)') == '!((T *)o)->f(x)'
+    assert _negate('p->q[3]') == '!p->q[3]'
+    assert _negate('p->x < 3') == 'p->x >= 3'
+    assert _negate('a & 1') == '!(a & 1)'

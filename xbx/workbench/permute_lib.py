@@ -361,7 +361,7 @@ def mut_inline_temp(body, rng):
 
 def _negate(cond):
     cond = cond.strip()
-    m = re.fullmatch(r'(?P<a>[^<>=!&|()]+?)\s*(?P<op>==|!=|<=|>=|<|>)\s*(?P<b>[^<>=!&|()]+)', cond)
+    m = re.fullmatch(r'(?P<a>(?:->|[^<>=!&|()])+?)\s*(?P<op>==|!=|<=|>=|<|(?<!-)>)\s*(?P<b>(?:->|[^<>=!&|()])+)', cond)
     if m:
         inverse = {'==': '!=', '!=': '==', '<': '>=', '>': '<=', '<=': '>', '>=': '<'}[m.group('op')]
         return f"{m.group('a')} {inverse} {m.group('b')}"
@@ -371,7 +371,15 @@ def _negate(cond):
     m = re.fullmatch(r'!\s*\((.*)\)', cond)
     if m and _split_top(cond, cond.index('(')) == len(cond):
         return m.group(1)
+    if _no_top_operator(cond):      # a name, call, member, index or cast: `!` needs no parentheses (review refuses them)
+        return f'!{cond}'
     return f'!({cond})'
+
+
+def _no_top_operator(expr):
+    from .levers import top_ops
+    ops, _ = top_ops(expr)
+    return ops is not None and not ops and '?' not in expr and not re.search(r'(?<![=!<>])=(?!=)', expr)
 
 
 def mut_swap_if_else(body, rng):
