@@ -501,7 +501,23 @@ def canon(v):
         if op in COMMUTATIVE and repr(a) > repr(b):
             a, b = b, a
         return ('bin', op, a, b)
+    if k == 'cast' and len(v) == 3 and _int32(v[1]):
+        a = canon(v[2])
+        # a 32-bit integer cast of a value that is already a 32-bit integer (bit operations, an integer
+        # literal, another such cast) keeps its bits
+        if a[0] == 'num' or a[0] == 'bin' and a[1] in INT_OPS or a[0] == 'cast' and _int32(a[1]):
+            return a
+        return ('cast', v[1], a)
     return tuple(canon(x) if isinstance(x, tuple) else x for x in v)
+
+
+INT_OPS = ('|', '&', '^', '<<', '>>', '%')
+
+
+def _int32(t):
+    t = t if isinstance(t, str) else ' '.join(t) if isinstance(t, (tuple, list)) else ''
+    return re.sub(r'\s+', ' ', t.strip()) in ('int', 'unsigned int', 'unsigned', 'signed int', 'long', 'unsigned long',
+                                              'DWORD', 'UINT', 'u32', 's32', 'int32_t', 'uint32_t')
 
 
 def truth(c):
@@ -672,7 +688,7 @@ class Runner:
         if k == 'un':
             return [(s2, ('un', e[1], v)) for s2, v in self.values(e[2], s)]
         if k == 'cast':
-            return [(s2, ('cast', e[1], v)) for s2, v in self.values(e[2], s)]
+            return [(s2, canon(('cast', e[1], v))) for s2, v in self.values(e[2], s)]
         if k == 'bin' and e[1] in ('&&', '||'):
             out = []
             for s1, a in self.values(e[2], s):

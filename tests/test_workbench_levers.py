@@ -339,3 +339,10 @@ def test_negation_needs_no_parentheses_and_reads_arrows():
     assert _negate('p->q[3]') == '!p->q[3]'
     assert _negate('p->x < 3') == 'p->x >= 3'
     assert _negate('a & 1') == '!(a & 1)'
+
+
+def test_equiv_reads_a_32_bit_cast_of_bit_operations_as_the_same_value():
+    start = "\n    int value = (alpha << 24) | color;\n    f(1, value);\n"
+    cast = "\n    int value = (alpha << 24) | color;\n    f(1, (unsigned int)value);\n"
+    assert equiv.equivalent(start, cast)[0] is True
+    assert equiv.equivalent("\n    f(1, x);\n", "\n    f(1, (unsigned int)x);\n")[0] is False
