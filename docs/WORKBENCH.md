@@ -323,6 +323,18 @@ register allocation as it was (it never counts them as uses), and large
 permutation searches over already accepted spellings stop finding anything
 long before the last functions.
 
+## Benchmark
+
+60 functions that ended matched in the jsrf-decomp lanes, each searched from
+its last draft at dist 1 to 40 (random sample, seed 1210), 90 s each, three
+searches at a time (`bench/` scripts in the PR that added this):
+
+| search | MATCH | acceptable (text rules + equivalent) | candidates per second per search |
+| --- | ---: | ---: | ---: |
+| before (d56a8a5) | 14 | 12 | 2.8 |
+| checks, levers, batched compiles | 17 | 17 | 15.8 |
+| + region targeting, priors, equiv fixes | 21 | 21 | 13.0 |
+
 ## What the ledgers say (`xbx mine`)
 
 Over the three jsrf-decomp lane ledgers (December 2026: 10394 pairs of a text
