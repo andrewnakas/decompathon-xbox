@@ -1276,7 +1276,7 @@ def sign_test(body, cx):
 # ------------------------------------------------------------------ found flag
 
 def found_flag(body, cx):
-    """Tails duplicated in some arms of an if  <->  a flag set in those arms and one shared tail:
+    """Tails duplicated in two or more arms of an if  <->  a flag set in those arms and one shared tail:
     if (a) {A T} else if (b) {B T} else {C}  ->  int found = 0; if (a) {A found = 1;} ... if (found) {T}
     and back (the flag assigned 0 right before, 1 as the last statement of some arms, tested once
     right after, named nowhere else)."""
@@ -1300,8 +1300,8 @@ def found_flag(body, cx):
             for t, cnt in groups.items():
                 if cnt == len(arms) and a[1]:
                     continue            # every arm: tail_out_of_arms
-                if cnt < 2 and not (cnt == 1 and len(arms) == 1):
-                    continue
+                if cnt < 2:
+                    continue            # one arm: the flag would replace nothing repeated (steering only)
                 if re.search(r'\b(case|default)\b', t) or any(M.declaration(x) for x in t.split('\n')):
                     continue
                 own = {d.group('name') for (o, c), tt in zip(arms, tails) if tt == t

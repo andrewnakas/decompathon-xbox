@@ -498,12 +498,25 @@ def test_found_flag_both_ways():
 
 
 def test_found_flag_inside_a_loop_and_not_past_a_local_of_its_arm():
-    body = ('\n    for (i = 0; i < n; i++)\n    {\n        if (k == 3)\n        {\n            if (a[i] == 0 || a[i] == 1)\n'
-            '            {\n                a[i] = 5;\n                f(i);\n            }\n        }\n        g();\n    }\n')
+    body = ('\n    for (i = 0; i < n; i++)\n    {\n        if (k == 3)\n        {\n            a[i] = 5;\n            f(i);\n        }\n'
+            '        else if (k == 4)\n        {\n            a[i] = 6;\n            f(i);\n        }\n        g();\n    }\n')
     out = bodies(levers.found_flag, body)
     assert out and all(equiv.equivalent(body, b)[0] is True for b in out)   # the dead flag does not split paths
-    local = '\n    if (c)\n    {\n        T *t = get();\n        use(t);\n    }\n'
+    local = ('\n    if (c)\n    {\n        T *t = get();\n        use(t);\n    }\n    else if (d)\n    {\n        T *t = get();\n'
+             '        use(t);\n    }\n')
     assert not bodies(levers.found_flag, local)
+
+
+def test_found_flag_not_for_a_tail_of_one_arm():
+    # int found = 0; if (c) { x(); found = 1; } if (found) return;  names nothing repeated: steering only
+    one = '\n    if (c)\n    {\n        x();\n        return;\n    }\n    y();\n'
+    assert not bodies(levers.found_flag, one)
+    one_of_three = ('\n    if (a)\n    {\n        f();\n        t(1);\n    }\n    else if (b)\n    {\n        g();\n    }\n'
+                    '    else\n    {\n        h();\n    }\n')
+    assert not bodies(levers.found_flag, one_of_three)
+    # the way back (a flag already in the source, set in one arm) still removes it
+    flag = '\n    int found = 0;\n    if (c)\n    {\n        x();\n        found = 1;\n    }\n    if (found)\n    {\n        return;\n    }\n    y();\n'
+    assert bodies(levers.found_flag, flag)
 
 
 def test_equiv_keeps_few_summaries_and_the_start_stays_cached():
