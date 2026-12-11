@@ -767,3 +767,30 @@ source), from a pass over 349 non-matching units of one project:
 What it does not see: anything the walk cannot pair (it reports a CONTROL
 difference and stops that path), loop-carried values (each segment is read
 on its own), and stores through pointers it cannot tell apart.
+
+## Small models: objdis
+
+`xbx objdis FILE.cpp [NAME...]` compiles a scratch file with the project's
+flags and lists every function in it; `xbx objdis FILE.obj` reads an object
+`xbx cc` wrote. It is for questions about the compiler rather than about one
+retail function (does a constant stay in a register with five uses across
+calls, when do two locals share a slot): a few functions in a file, no
+retail counterpart, so `xbx diff` and `xbx asm` do not apply. Offsets are per
+function, relocation targets are named after the instruction, alignment nops
+are kept, and switch tables are listed as data:
+
+    $ xbx objdis models.cpp w6v
+    ?w6v@@YAXPAUS@@@Z:  (0x80 bytes)
+      0000  push esi
+      0001  mov esi, dword ptr [esp + 8]
+      0005  mov eax, dword ptr [esi + 0x20]
+      0008  cmp eax, 5
+      000b  ja 0x65
+      000d  jmp dword ptr [eax*4]  ; $L377
+      0014  call 0x19  ; ?q@@YAHXZ
+      0019  mov dword ptr [esi], 4
+      ...
+      0068  dd $L309 (+0x14)
+
+`objdump -d` on the same object folds the `$L` labels into the listing as
+if they started functions, which is why this exists.
