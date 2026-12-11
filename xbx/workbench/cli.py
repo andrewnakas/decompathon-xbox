@@ -546,10 +546,12 @@ def cmd_search_all(a):
             f.write(text)
         m = re.search(r'== done \S+: start (.*?) -> best (.*?) in (\d+)s, (\d+) candidates', text)
         files = re.findall(r'^\S+ (best_\d+\.\w+|flag_\d+\.\w+): ', text, re.M)
+        hint = re.search(r'HINT: (the difference points outside.*)', text)
         r = dict(addr=f'{addr:08X}', start=m.group(1) if m else None, best=m.group(2) if m else None,
                  seconds=round(time.time() - t0), candidates=int(m.group(4)) if m else 0,
                  file=os.path.join(project.workdir(addr), 'search', files[-1]) if files else None,
-                 note='' if m else (text.strip().splitlines() or ['no output'])[-1][:200])
+                 note='' if m else (text.strip().splitlines() or ['no output'])[-1][:200],
+                 outside=hint.group(1) if hint else '')
         print(f"{r['addr']}  {r['start'] or '-'}  ->  {r['best'] or r['note']}", flush=True)
         return r
 
@@ -568,7 +570,8 @@ def cmd_search_all(a):
     lines = [f'{len(results)} functions, {sum(r["best"] == "MATCH" for r in results)} MATCH, budget {a.budget:.0f}s each', '']
     for r in results:
         lines.append(f"{r['addr']}  {r['start'] or '-':>36}  ->  {r['best'] or r['note']}"
-                     + (f"   {show(r['file'])}" if r['file'] else ''))
+                     + (f"   {show(r['file'])}" if r['file'] else '')
+                     + (f"\n          {r['outside']}" if r['outside'] else ''))
     with open(os.path.join(out, 'summary.txt'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
     with open(os.path.join(out, 'summary.json'), 'w', encoding='utf-8') as f:

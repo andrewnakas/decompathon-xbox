@@ -147,6 +147,43 @@ class Search:
         self.classes, self.hint_keys = classes, keys
         return w
 
+    # ---------------------------------------------------------------- evidence outside the body
+    def outside_hint(self, start):
+        """A HINT line when retail's evidence points outside the body (evidence.py, `xbx calls`): a callee
+        one side calls and the other does not, a call set up in another order, or most of the
+        difference within a few instructions of calls. A body rewrite does not fix those."""
+        import contextlib, io
+        from . import cli as wcli, evidence
+        path = os.path.join(self.project.workdir(self.addr),
+                            f'e{os.getpid()}' + (os.path.splitext(self.project.unit_glob)[1] or '.cpp'))
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(start.text)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                verdict, v, rx, ry, ops = wcli._sides(self.addr, path)
+        except (SystemExit, Exception):  # noqa: BLE001
+            return None
+        finally:
+            os.remove(path)
+        found = evidence.call_set(rx, ry, ops)
+        differing = sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in ops if op != 'equal')
+        notes = []
+        for t, e in found.items():
+            name = f'{t:08X}' if t is not None else 'an indirect call'
+            if e['retail'] != e['ours']:
+                notes.append(f'{name} called {e["retail"]}x by retail, {e["ours"]}x by ours')
+            elif e['setup'] == 'order':
+                notes.append(f'{name} set up in another order')
+        blame = max((e['blame'] for e in found.values()), default=0)
+        if differing and blame * 2 >= differing and not notes:
+            t = max(found, key=lambda k: found[k]['blame'])
+            notes.append(f'{blame} of {differing} differing instructions are next to calls of '
+                         + (f'{t:08X}' if t is not None else 'an indirect call'))
+        if not notes:
+            return None
+        return ('the difference points outside the body (xbx calls / callsites ' + f'{self.addr:08X}): '
+                + '; '.join(notes[:3]))
+
     # ---------------------------------------------------------------- scoring
     def score(self, items):
         """items: [(body, parent State, mutator, note)] -> [(item, text, v)], one compile at a time.
@@ -384,6 +421,9 @@ class Search:
                      'candidates are checked by the text rules only')
         self.log(f'== search {self.addr:08X} start {fmt(start.v)} classes {" ".join(self.classes)}; '
                  f'{len(self.mutators)} mutators, beam {self.width}, {self.seconds:.0f}s')
+        hint = self.outside_hint(start)
+        if hint:
+            self.log('   HINT: ' + hint)
         top = sorted(self.w.items(), key=lambda kv: -kv[1])[:8]
         self.log('   weights: ' + ' '.join(f'{n}={x:.2f}' for n, x in top))
         best = flagged = lowest = start
