@@ -18,7 +18,7 @@ as written if that changes its score, which it should not).
 Derived from the h2m workbench of the halo2-decompiled project (GPL-3.0-or-later).
 """
 import collections, difflib, itertools, os, random, re, time
-from . import classify, ledger, metrics, mutators, scorer
+from . import classify, equiv, ledger, levers, metrics, mutators, scorer
 
 SEARCH_TOOL_TIMEOUT = 30  # seconds one compiler run may take during a search (XBX_TOOL_TIMEOUT overrides)
 NUMBERS = ('match', 'lock', 'dist', 'sem', 'frame', 'first')
@@ -40,7 +40,10 @@ def fmt(v):
         return 'ERROR'
     if v.get('match'):
         return 'MATCH'
-    return f"lock {v['lock']} dist {v['dist']} sem {v['sem']}"
+    code = ''
+    if v.get('cdist') is not None and (v['cdist'], v.get('csem')) != (v['dist'], v['sem']):
+        code = f" (code only: dist {v['cdist']} sem {v['csem']})"
+    return f"lock {v['lock']} dist {v['dist']} sem {v['sem']}{code}"
 
 
 def ledger_rates():
@@ -69,7 +72,7 @@ class Search:
         self.body0 = mutators.body_of(self.text0, addr)       # ValueError when the unit has no func_XXXXXXXX
         folders = [os.path.dirname(os.path.abspath(path))] + scorer.unit_dirs(self.project) + list(self.project.includes)
         self.cx = mutators.Ctx(addr, self.text0, seed, folders)
-        self.mutators = [m for m in mutators.ALL if not only or m.__name__ in only]
+        self.mutators = [m for m in mutators.ALL + levers.LEVERS if not only or m.__name__ in only]
         self.out = os.path.join(self.project.workdir(addr), 'search')
         os.makedirs(self.out, exist_ok=True)
         self.logf = open(os.path.join(self.out, 'log.txt'), 'a', encoding='utf-8')
@@ -78,6 +81,9 @@ class Search:
         self.tries = collections.Counter()
         self.wins = collections.Counter()
         self.errors = collections.Counter()
+        self.refused = collections.Counter()      # candidates the equivalence check refused, per mutator
+        self.per_round = 12                         # candidates compiled together (one cl.exe run)
+        self.checked = True                         # whether the start can be read by equiv
         self.compiles = 0
         self.written = 0
         self.deadline = 0
@@ -128,6 +134,10 @@ class Search:
         """items: [(body, parent State, mutator, note)] -> [(item, text, v)], one compile at a time.
         A compile the toolchain gives up on comes back as an error and is not recorded."""
         out = []
+        try:
+            scorer.prefetch(self.addr, [self.full(it[0]) for it in items])
+        except Exception as e:  # noqa: BLE001  (each is then compiled alone)
+            self.log(f'   batch compile failed: {str(e)[-200:]}')
         for it in items:
             body, parent, mut, note = it
             text = self.full(body)
@@ -180,6 +190,11 @@ class Search:
             if h in self.seen:
                 continue
             self.seen.add(h)
+            if self.checked:
+                same, why = equiv.equivalent(self.body0, body)
+                if same is not True:
+                    self.refused[name] += 1
+                    continue
             return body, name, note
         st.exhausted = True
         return None
@@ -220,6 +235,8 @@ class Search:
                     b = b[:j1] + a[i1:i2] + b[j2:]
                 body = '\n'.join(b)
                 if mutators.policy(body, self.body0)[0]:
+                    continue
+                if self.checked and equiv.equivalent(self.body0, body)[0] is not True:
                     continue
                 self.seen.add(scorer.digest(self.full(body)))
                 what = ', '.join(f'{i1}-{i2}' for _, i1, i2, _, _ in sel)
@@ -285,6 +302,12 @@ class Search:
                 self.log(f'    ! {p}')
             return start
         self.w = self.weights(start)
+        try:
+            equiv.summary(self.body0)
+        except Exception as e:  # noqa: BLE001
+            self.checked = False
+            self.log(f'   the equivalence check cannot read the start ({type(e).__name__} {str(e)[:80]}): '
+                     'candidates are checked by the text rules only')
         self.log(f'== search {self.addr:08X} start {fmt(start.v)} classes {" ".join(self.classes)}; '
                  f'{len(self.mutators)} mutators, beam {self.width}, {self.seconds:.0f}s')
         top = sorted(self.w.items(), key=lambda kv: -kv[1])[:8]
@@ -298,7 +321,7 @@ class Search:
                 break
             items = []
             ranks = [1.0 / (1 + r) / (1 + s.expanded / 40) for r, s in enumerate(beam)]
-            for _ in range(3):
+            for _ in range(self.per_round):
                 for _ in range(len(beam) + 2):
                     live = [(s, w) for s, w in zip(beam, ranks) if not s.exhausted]
                     if not live:
@@ -337,4 +360,7 @@ class Search:
                  f'{self.compiles} candidates scored (ledger hits included), {len(self.pool)} distinct states that compiled')
         self.log('   per mutator (tried/compile errors/improved the parent): ' + ' '.join(
             f'{n}={self.tries[n]}/{self.errors[n]}/{self.wins[n]}' for n in sorted(self.tries, key=lambda n: -self.tries[n])))
+        if self.refused:
+            self.log('   refused as not equivalent to the start: ' + ' '.join(
+                f'{n}={k}' for n, k in self.refused.most_common()))
         return best
