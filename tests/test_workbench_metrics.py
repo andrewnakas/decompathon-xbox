@@ -196,6 +196,54 @@ def test_ledger_history_lists_what_compiled_best_first(book):
     assert book.history(BASE, 2)[1][8] == '/somewhere/v_b.cpp'
 
 
+# The pinned xbx (d56a8a5) writes a variant by position, 15 values; round 87 saw it fail on a ledger the
+# workbench had used: "table variant has 17 columns but 15 values".
+PINNED_PUT = 'insert or replace into variant values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+
+
+def pinned_put(db_path, va, h):
+    import sqlite3
+    con = sqlite3.connect(db_path)
+    con.execute(PINNED_PUT, (va, h, None, 'file', '', 0.0, 1, 0, 3, 2, 1, 0, 0x1c, None, None))
+    con.commit()
+    con.close()
+
+
+def test_ledger_stays_writable_by_the_pinned_xbx(book, tmp_path):
+    v = dict(match=0, lock=3, dist=2, sem=1, frame=0, first=0x1c, problems=[], cdist=1, csem=0)
+    book.put(BASE, 'a' * 16, v)
+    assert book.get(BASE, 'a' * 16) == v
+    book.use(None)
+    pinned_put(str(tmp_path / 'ledger' / 'xbx.db'), BASE, 'b' * 16)
+    book.use(str(tmp_path / 'ledger' / 'xbx.db'))
+    assert book.get(BASE, 'b' * 16)['dist'] == 2 and 'cdist' not in book.get(BASE, 'b' * 16)
+    assert book.get(BASE, 'a' * 16) == v
+
+
+def test_ledger_widened_by_an_earlier_workbench_is_narrowed(book, tmp_path):
+    import sqlite3
+    p = str(tmp_path / 'old.db')
+    con = sqlite3.connect(p)
+    con.execute('''create table variant(va integer, hash text, parent text, origin text, note text, t real,
+        ok integer, match integer, lock integer, dist integer, sem integer, frame integer, first integer,
+        error text, path text, primary key (va, hash))''')
+    con.execute('alter table variant add column cdist integer')
+    con.execute('alter table variant add column csem integer')
+    con.execute('insert into variant values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (BASE, 'a' * 16, None, 'search:x', '', 0.0, 1, 0, 3, 5, 2, 0, 0x1c, None, None, 1, 0))
+    con.commit()
+    with pytest.raises(sqlite3.OperationalError, match='17 columns but 15 values'):
+        con.execute(PINNED_PUT, (BASE, 'b' * 16, None, 'file', '', 0.0, 1, 0, 3, 2, 1, 0, 0x1c, None, None))
+    con.close()
+    book.use(p)
+    assert book.get(BASE, 'a' * 16)['cdist'] == 1
+    book.use(None)
+    pinned_put(p, BASE, 'b' * 16)
+    book.use(p)
+    assert book.get(BASE, 'b' * 16)['dist'] == 2
+    assert book.get(BASE, 'a' * 16)['cdist'] == 1 and book.get(BASE, 'a' * 16)['csem'] == 0
+
+
 def test_ledger_facts(book):
     assert book.fact(BASE, 'classes') is None
     book.set_fact(BASE, 'classes', ['regs', 'stack'])
