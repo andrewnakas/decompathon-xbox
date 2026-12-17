@@ -294,3 +294,37 @@ def test_call_gaps_lists_only_targets_called_a_different_number_of_times():
     slot = evidence.Indirect('slot', 0x14)
     found = {0x12000: dict(retail=2, ours=2), slot: dict(retail=3, ours=2), 0x13000: dict(retail=0, ours=1)}
     assert sorted(cli.call_gaps(found), key=str) == sorted([(slot, 3, 2), (0x13000, 0, 1)], key=str)
+
+
+# ------------------------------------------------------------------ our calls as the linker would place them
+
+def _rider_verdict(placement, links=None):
+    """A caller at BASE that calls a function whose body is in the same object (a rider)."""
+    from types import SimpleNamespace
+    from xbx import coff
+    import cofftool
+    caller, rider = '?func_00011000@@YAXXZ', '?func_00012000@@YAXXZ'
+    data = bytes.fromhex('e800000000' 'c3')
+    obj = coff.Coff(cofftool.build(
+        [dict(name='.text', data=data, flags=cofftool.TEXT, relocs=[(1, rider, coff.REL_REL32)], comdat=1),
+         dict(name='.text', data=bytes.fromhex('33c0c3'), flags=cofftool.TEXT, comdat=1)],
+        [dict(name=caller, section=1, type=cofftool.FUNCTION), dict(name=rider, section=2, type=cofftool.FUNCTION)]))
+    blocks = {b.name: b for b in obj.functions()}
+    return SimpleNamespace(ours=data, mask=[False] * len(data), obj=obj, primary=caller, addr=0x11000,
+                           placement={blocks[n].key: at for n, at in placement.items()}, links=links or {}, assumed={})
+
+
+def _call_target(verdict):
+    from xbx.workbench import cli
+    data = cli.linked_ours(verdict)
+    return (verdict.addr + 5 + int.from_bytes(data[1:5], 'little', signed=True)) & 0xFFFFFFFF
+
+
+def test_a_call_of_a_rider_goes_where_its_name_says(monkeypatch):
+    from xbx.workbench import asm, cli
+    monkeypatch.setattr(cli, 'tree_symbols', lambda: {})
+    monkeypatch.setattr(asm, 'apply_mask', lambda data, mask: bytes(data))
+    rider = '?func_00012000@@YAXXZ'
+    assert _call_target(_rider_verdict({})) == 0x12000                       # from its name
+    assert _call_target(_rider_verdict({}, {rider: 0x14000})) == 0x14000     # a sym line wins over the name
+    assert _call_target(_rider_verdict({rider: 0x2454589B})) == 0x12000      # not where misaligned bytes point
