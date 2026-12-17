@@ -1,0 +1,111 @@
+"""`xbx riders`: reading declarations out of unit texts and composing a caller
+with a callee's whole unit. No game file, no compiler."""
+import re
+
+import pytest
+
+from xbx.workbench import riders
+
+CALLER = '''/* fuzzy: 98.2 */
+struct Vector3 { float x; float y; float z; };
+struct Player {
+    virtual void slot0();
+    int func_00001000(int id, const Vector3 &at);   // func_00001000(no, declaration, here)
+    static void func_00002000(void *data);
+    void func_00003000();
+};
+void __stdcall func_00004000(int values[], unsigned int count);
+
+void Player::func_00003000()
+{
+    Vector3 at;
+    func_00001000(1, at);
+}
+'''
+
+CALLEE = '''void *operator new(unsigned int size);
+
+struct Point { float v[3]; };
+struct Player {
+    int func_00001000(int id, Point *at);
+};
+
+// The callee.
+int Player::func_00001000(int id, Point *at)
+{
+    return id ? func_00001000(id - 1, at) : 0;
+}
+'''
+
+
+def test_declarations_finds_members_statics_and_free_functions():
+    d, = riders.declarations(CALLER, 'func_00001000')
+    assert (d['cls'], d['ret'], d['params'], d['body']) == ('Player', 'int', ['int id', 'const Vector3 &at'], None)
+    d, = riders.declarations(CALLER, 'func_00002000')
+    assert d['static'] and d['ret'] == 'void'
+    d, = riders.declarations(CALLER, 'func_00004000')
+    assert (d['cls'], d['conv'], len(d['params'])) == (None, '__stdcall', 2)
+
+
+def test_a_call_is_not_a_declaration():
+    assert len(riders.declarations(CALLER, 'func_00001000')) == 1
+
+
+def test_the_definition_is_found_behind_its_declaration():
+    first, second = riders.declarations(CALLEE, 'func_00001000')
+    assert first['body'] is None and second['body'] and second['cls'] == 'Player'
+
+
+@pytest.mark.parametrize('text, kind', [
+    ('int count', ('val', 'int')), ('unsigned int', ('val', 'unsigned int')), ('const Node *node', ('ptr', 'const Node *')),
+    ('Vector3 &at', ('ref', 'Vector3')), ('int values[4]', ('ptr', 'int *')), ('Pair pair', ('obj', 'Pair')),
+    ('int count = 0', ('val', 'int')),
+])
+def test_kind(text, kind):
+    assert riders.kind(text) == kind
+
+
+@pytest.mark.parametrize('text', ['...', 'void (*call)(int)', 'float m[4][4]'])
+def test_parameters_it_does_not_read_are_refused(text):
+    with pytest.raises(riders.No):
+        riders.kind(text)
+
+
+def test_compose_puts_the_callee_s_types_in_a_namespace_and_forwards_to_it():
+    out = riders.compose(CALLER, [('func_00001000', CALLEE)])
+    assert 'fuzzy' not in out
+    head, inner = out.split('namespace r0 {')
+    assert 'operator new' in head and 'operator new' not in inner        # allocation functions stay global
+    assert 'func_00001000__b(id - 1, at)' in inner                       # the recursion stays in the body
+    assert re.search(r'^int  ?Player::func_00001000\(int a0, const Vector3 &a1\) ', out, re.M)
+    assert '(const void *)&a1' in out                                    # a reference here, a pointer there
+
+
+def test_compose_refuses_what_it_cannot_forward():
+    with pytest.raises(riders.No, match='parameter counts'):
+        riders.compose(CALLER, [('func_00001000', CALLEE.replace('int id, Point *at', 'int id'))])
+    with pytest.raises(riders.No, match='does not declare'):
+        riders.compose(CALLER, [('func_00009999', CALLEE)])
+    composed = riders.compose(CALLER, [('func_00001000', CALLEE)])
+    with pytest.raises(riders.No, match='already'):
+        riders.compose(composed, [('func_00001000', CALLEE)])
+
+
+def test_chain_stops_at_functions_it_has_seen():
+    units = {1: 'int func_00000002(int a);\nint func_00000001(int a) { return func_00000002(a); }\n',
+             2: 'int func_00000001(int a);\nint func_00000002(int a) { return a ? func_00000001(a) : 0; }\n'}
+    read = lambda a: (units.get(a), True)                                # noqa: E731
+    text, n = riders.chain(1, {1: [2], 2: [1]}, lambda x, c: True, 3, {1}, read)
+    assert n == 1 and text.count('namespace r0') == 1
+
+
+def test_call_table():
+    calls, callers = riders.call_table({1: {'calls': '00000002 00000003 00000002'}, 2: {'calls': ''}, 3: {}})
+    assert calls == {1: [2, 3], 2: [], 3: []} and callers == {2: {1}, 3: {1}}
+
+
+def test_best_wants_an_improvement():
+    v = lambda dist, match=False: dict(dist=dist, sem=0, lock=0, match=match)   # noqa: E731
+    base = (1, 'as it is', v(4), '')
+    assert riders.best([base, (1, 'A', v(4), ''), (1, 'B', None, 'error')]) is None
+    assert riders.best([base, (1, 'A', v(2), ''), (1, 'B', v(0, True), '')])[1] == 'B'

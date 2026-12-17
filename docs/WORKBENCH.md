@@ -46,6 +46,7 @@ one variant at a time; one compile takes a second or two and little memory.
 | `xbx/workbench/levers.py` | rewrites taken from the levers the jsrf-decomp lanes found by hand |
 | `xbx/workbench/legal.py` | what review accepts: refuses a candidate that adds a banned form |
 | `xbx/workbench/equiv.py` | whether a rewrite does what its start does (symbolic paths: stores, calls, returns) |
+| `xbx/workbench/riders.py` | the sweep for callee bodies that have to be in the same unit |
 | `xbx/workbench/search.py` | beam search over those rewrites; `search-all` over a list |
 | `xbx/workbench/mine.py` | the kinds of source change that came with matches in ledgers |
 | `xbx/workbench/evidence.py` | retail's evidence outside the body: call-site argument setup, call sets, stack cells, global blocks |
@@ -108,6 +109,7 @@ ADDR is hex, with or without `0x`.
 | `exemplars ADDR [FILE]` | `xbx exemplars 00011070` | matched functions whose retail code contains retail's sequence at each divergent region, and the nearest matched functions overall |
 | `search ADDR [--start F] [--also F...] [--ancestors N] [--time-limit S] [--beam N] [--seed K] [--only m1,m2]` | `xbx search 00011070 --time-limit 600` | beam search over the source rewrites; improvements are reduced to the hunks that matter and written to `<XBX_OUT>/<addr>/search/` |
 | `search-all --list FILE [--budget S] [--workers N] [--wrap CMD]` | `xbx search-all --list park.txt --budget 300 --wrap 'memgate --need 1 --'` | one search per line of FILE (`ADDR [START_FILE [ALSO_FILE...]]`, the extra files passed as `--also`), N at a time, then `<XBX_OUT>/search-all/summary.txt` (and `.json`): matches first (tagged ones after the clean ones), then by dist removed, with the best file, any hint that the difference is outside the body, and any declaration conflict |
+| `riders [ADDR...] [--workers N] [-v]` | `xbx riders --workers 4` | the functions that get closer, or match, when the compiler can see the body of a function they call, best first. The composed source is a probe, never a unit (`--show ADDR CALLEE...` prints it): write a hit by hand with one set of types. A callee marked `n` is not matched yet |
 | `mine --db DB [--db DB...] [--json OUT] [--top N]` | `xbx mine --db build/xbx/xbx.db` | every text in the ledgers paired with its nearest earlier text of the same function, each pair's change classified (statement order, declaration moved, compare flipped, local added or inlined, ...), the kinds ranked by the matches they came with, and the search mutators' success rates |
 | `callsites ADDR [--top N]`, `calls ADDR [FILE] [--window N]`, `frame ADDR [FILE]`, `blocks ADDR [FILE]` | `xbx calls 00011070` | retail's evidence outside the body: see [Strategies outside the body](#strategies-outside-the-body) |
 
