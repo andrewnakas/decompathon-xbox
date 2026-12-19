@@ -301,6 +301,19 @@ def guessed(verdict):
     return sorted(n for n in verdict.assumed if n not in tree)
 
 
+def _named(verdict, name):
+    """The address a symbol's name maps to (the unit, the shared table, any unit's sym line, or the address
+    in the name itself), or None. Never an address the match only took from retail."""
+    from .. import units
+    known = verdict.links.get(name)
+    if known is None:
+        known = tree_symbols().get(name)
+    if known is None:
+        hit = units.placeholder(name)
+        known = hit[1] if hit else None
+    return known
+
+
 def linked_ours(verdict):
     """Our function's bytes as the linker would place them at retail's address: every relocation field
     holds the address its symbol resolved to (the field is left as it is when nothing resolves it), and
@@ -324,8 +337,13 @@ def linked_ours(verdict):
             section_symbol = obj._is_section_symbol(sym)
             offset = sym.value + (addend if section_symbol else 0)
             b = obj.block_at(sym.section, offset)
-            if b is not None and b.key in verdict.placement:
-                target = verdict.placement[b.key] + offset - b.start + (0 if section_symbol else addend)
+            # a block's own name first: the match places a block where retail's bytes at the same offset point,
+            # and those are unrelated bytes once the code before them differs in length
+            base = _named(verdict, b.name) if b is not None else None
+            if base is None and b is not None:
+                base = verdict.placement.get(b.key)
+            if base is not None:
+                target = base + offset - b.start + (0 if section_symbol else addend)
         else:
             known = verdict.links.get(sym.name)
             if known is None:
