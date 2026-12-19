@@ -109,3 +109,13 @@ def test_best_wants_an_improvement():
     base = (1, 'as it is', v(4), '')
     assert riders.best([base, (1, 'A', v(4), ''), (1, 'B', None, 'error')]) is None
     assert riders.best([base, (1, 'A', v(2), ''), (1, 'B', v(0, True), '')])[1] == 'B'
+
+
+def test_compose_keeps_operator_new_and_delete_calls_in_the_body():
+    callee = CALLEE.replace('void *operator new(unsigned int size);',
+                            'void *__cdecl operator new(unsigned int size);\nvoid __cdecl operator delete(void *memory) throw();')
+    callee = callee.replace('    return id ?', '    Point *p = (Point *)operator new(sizeof(Point));\n    operator delete(p);\n    return id ?')
+    head, inner = riders.compose(CALLER, [('func_00001000', callee)]).split('namespace r0 {')
+    assert 'operator new(unsigned int size);' in head and 'throw();' in head   # declarations move up
+    assert '(Point *)operator new(sizeof(Point));' in inner                    # calls stay in the body
+    assert 'operator delete(p);' in inner and 'operator delete(p);' not in head

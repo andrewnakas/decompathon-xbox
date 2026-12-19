@@ -165,7 +165,9 @@ def rider(caller, name, callee, ns):
     def hoist(m):
         glob.append(m.group(0).strip())
         return ''
-    text = re.sub(r'^[^\n;{}]*\boperator\s+(?:new|delete)\s*(?:\[\])?\s*\([^;{}]*\)\s*;', hoist, text, flags=re.M)
+    # Only file-scope declarations (`void *__cdecl operator new(unsigned int size);`, `... throw();`) move up;
+    # calls such as `p = (T *)operator new(n);` or `operator delete(p);` stay in the body.
+    text = re.sub(r'^(?:extern\s+)?void\b[^\n;{}=()]*\boperator\s+(?:new|delete)\s*(?:\[\])?\s*\([^;{}]*\)[^\n;{}=]*;', hoist, text, flags=re.M)
     text = re.sub(r'^\s*#\s*include[^\n]*', hoist, text, flags=re.M)
     text = re.sub(WORD % name, inner, text)
     ap, aa, ga = [], [], []
