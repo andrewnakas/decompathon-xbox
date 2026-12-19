@@ -686,10 +686,13 @@ def unbalanced(diffs):
         # the other side has t on an enclosing or enclosed path (hoisted or sunk); or this side has t in
         # both arms of the branch above p and the other side has it in one of them (computed before the
         # branch on one side, in one arm on the other). One arm alone is not excused: an inverted test.
+        # An occurrence the other side has on a path where this side has t too is that path's own and
+        # accounts for nothing here: retail `add ebx, 0x20` in both arms against ours in one of them is a
+        # dropped statement, not a hoist.
         if any(lineal(p, q) and t in other[q] for q in first):
             return True
         return (any(other_arm(p, q) and t in mine[q] for q in first)
-                and any((other_arm(p, q) or q == p or q.startswith(p + '/')) and t in other[q] for q in first))
+                and any(other_arm(p, q) and t in other[q] and t not in mine[q] for q in first))
 
     out = []
     for p, d in first.items():

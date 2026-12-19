@@ -102,3 +102,24 @@ def test_an_inverted_integer_test_is_flagged():
     # the sense flips, so the arms pair crosswise and their contents differ: 1 against 0
     assert [d.kind for d in r['flagged']] == ['value', 'value']
     assert not r['only_retail'] and not r['only_ours']              # the function-wide tokens are the same
+
+
+def _seg(path, retail, ours):
+    return bisim.Diff('segment', path, 0, 0, retail, ours, [], [])
+
+
+def test_a_statement_dropped_from_one_arm_is_flagged():
+    # retail `add ebx, 0x20` in two arms of one branch, ours in only the second (the same path as retail's):
+    # that path's occurrences pair with each other, so nothing accounts for the one retail has in the first
+    diffs = [_seg('entry/t/f', ['add R, 0x20', 'mov R, 4:[R+0x4]'], ['mov R, 4:[R+0x4]', 'nop']),
+             _seg('entry/t/t/f', ['add R, 0x20', 'push R'], ['push R', 'add R, 0x20'])]
+    out = bisim.unbalanced(diffs)
+    assert [(d.path, d.retail, d.ours) for d in out] == [('entry/t/f', ['#0x20'], ['-'])]
+
+
+def test_a_statement_moved_to_a_deeper_arm_is_still_excused():
+    # retail has it in both arms, ours in one arm further down where retail has none: a sunk value
+    diffs = [_seg('entry/t/f', ['add R, 0x20', 'push R'], ['push R', 'nop']),
+             _seg('entry/t/t', ['add R, 0x20', 'push R'], ['push R', 'nop']),
+             _seg('entry/t/t/t', ['push R', 'nop'], ['add R, 0x20', 'push R'])]
+    assert bisim.unbalanced(diffs) == []
