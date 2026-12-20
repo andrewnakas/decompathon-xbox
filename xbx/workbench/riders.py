@@ -170,6 +170,10 @@ def rider(caller, name, callee, ns):
     text = re.sub(r'^(?:extern\s+)?void\b[^\n;{}=()]*\boperator\s+(?:new|delete)\s*(?:\[\])?\s*\([^;{}]*\)[^\n;{}=]*;', hoist, text, flags=re.M)
     text = re.sub(r'^\s*#\s*include[^\n]*', hoist, text, flags=re.M)
     text = re.sub(WORD % name, inner, text)
+    fn = nested(callee, fd['cls'])
+    cn = nested(caller, cd['cls'])
+    fk = [(k, qualify(t, fd['cls'], fn)) for k, t in fk]
+    fkr = (fkr[0], qualify(fkr[1], fd['cls'], fn))
     ap, aa, ga = [], [], []
     for i, ((c, ct), (f, ft)) in enumerate(zip(ck, fk)):
         if f in ('ptr', 'ref'):
@@ -195,7 +199,7 @@ def rider(caller, name, callee, ns):
     adapter = f"__forceinline {ar} {name}__a({sig}) {{ {ret}{target}({', '.join(aa)}); }}"
     if byval:
         sig = ', '.join(['void *out'] + (['void *self'] if member else []) + ap)
-        adapter = f"__forceinline void {name}__a({sig}) {{ *({scoped(fd)} *)out = {target}({', '.join(aa)}); }}"
+        adapter = f"__forceinline void {name}__a({sig}) {{ *({qualify(scoped(fd), fd['cls'], fn)} *)out = {target}({', '.join(aa)}); }}"
     args = ', '.join((['(void *)this'] if member else []) + ga)
     back = ''
     if ckr[0] != 'void':
@@ -210,11 +214,48 @@ def rider(caller, name, callee, ns):
     owner = cd['cls'] + '::' if cd['cls'] else ''
     tail = ' const' if re.search(r'\bconst\b', cd['tail']) else ''
     if byval:
-        rt = scoped(cd)
+        rt = qualify(scoped(cd), cd['cls'], cn)
         return '\n'.join(glob) + (f"\nnamespace {ns} {{\n{text}\n{adapter}\n}}\n{rt} {cd['conv']} {owner}{name}({', '.join(cs)}){tail} "
-                                  f"{{ {rt} out; {ns}::{name}__a({', '.join(['&out'] + ([args] if args else []))}); return out; }}\n")
-    fwd = f"{cd['ret']} {cd['conv']} {owner}{name}({', '.join(cs)}){tail} {{ {back}{ns}::{name}__a({args}); }}"
+                                  f"{{ union {{ char raw[sizeof({rt})]; int align; }} out; "
+                                  f"{ns}::{name}__a({', '.join(['&out'] + ([args] if args else []))}); return *({rt} *)&out; }}\n")
+    fwd = f"{qualify(cd['ret'], cd['cls'], cn)} {cd['conv']} {owner}{name}({', '.join(cs)}){tail} {{ {back}{ns}::{name}__a({args}); }}"
     return '\n'.join(glob) + f'\nnamespace {ns} {{\n{text}\n{adapter}\n}}\n{fwd}\n'
+
+
+def nested(text, cls):
+    """The type names class `cls` declares inside its own body (`struct Node`, `typedef ... Value;`, enums)."""
+    if not cls:
+        return set()
+    out = set()
+    for m in re.finditer(r'\b(?:struct|class|union)\s+%s\b[^;{]*\{' % re.escape(cls.split('::')[-1]), text):
+        depth, i = 1, m.end()
+        start = i
+        while i < len(text) and depth:
+            depth += {'{': 1, '}': -1}.get(text[i], 0)
+            i += 1
+        body, flat, d = text[start:i - 1], [], 0
+        for ch in body:                       # keep only the class's own level
+            if ch == '{':
+                d += 1
+                flat.append(' { ')
+                continue
+            if ch == '}':
+                d -= 1
+                flat.append(' } ')
+                continue
+            if d == 0:
+                flat.append(ch)
+        top = ''.join(flat)
+        out.update(re.findall(r'\b(?:struct|class|union|enum)\s+(\w+)\s*\{', top))
+        out.update(re.findall(r'\btypedef\b[^;]*?\b(\w+)\s*;', top))
+    return out
+
+
+def qualify(t, cls, names):
+    """Type text `t` with each name in `names` (types nested in `cls`) written as cls::name."""
+    if not cls or not names:
+        return t
+    return re.sub(r'(?<![\w:])(%s)\b' % '|'.join(sorted(map(re.escape, names))), cls + r'::\1', t)
 
 
 def scoped(d):
