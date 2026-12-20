@@ -119,3 +119,49 @@ def test_compose_keeps_operator_new_and_delete_calls_in_the_body():
     assert 'operator new(unsigned int size);' in head and 'throw();' in head   # declarations move up
     assert '(Point *)operator new(sizeof(Point));' in inner                    # calls stay in the body
     assert 'operator delete(p);' in inner and 'operator delete(p);' not in head
+
+
+NESTED_CALLER = '''struct List {
+    struct Node { Node *next; int value; };
+    struct iterator { Node *node; iterator(Node *n) : node(n) {} };
+    Node *head;
+    Node *func_00002000(Node *next, int value);
+    iterator func_00003000(Node *at);
+    void push(int value) { head = func_00002000(head, value); func_00003000(head); }
+};
+'''
+
+NESTED_CALLEE = '''struct List {
+    struct Node { Node *next; int value; };
+    struct iterator { Node *node; iterator(Node *n) : node(n) {} };
+    Node *head;
+    Node *func_00002000(Node *next, int value);
+    iterator func_00003000(Node *at);
+};
+
+List::Node *List::func_00002000(Node *next, int value)
+{
+    Node *node = next;
+    node->value = value;
+    return node;
+}
+
+List::iterator List::func_00003000(Node *at)
+{
+    return iterator(at->next);
+}
+'''
+
+
+def test_compose_qualifies_types_nested_in_the_class():
+    # the adapter sits at namespace scope and the forwarder's result type before List::: both need List::Node
+    text = riders.compose(NESTED_CALLER, [('func_00002000', NESTED_CALLEE)])
+    adapter = [l for l in text.splitlines() if 'func_00002000__a(' in l and l.startswith('__forceinline')][0]
+    assert '(List::Node *)a0' in adapter
+    assert re.search(r'^List::Node \*\s+List::func_00002000\(', text, re.M)
+
+
+def test_compose_returns_a_class_without_a_default_constructor():
+    text = riders.compose(NESTED_CALLER, [('func_00003000', NESTED_CALLEE)])
+    fwd = [l for l in text.splitlines() if 'List::func_00003000(' in l and '{' in l and 'r0::' in l][0]
+    assert 'iterator out;' not in fwd and 'char raw[sizeof(' in fwd
