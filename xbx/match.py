@@ -356,7 +356,15 @@ class Matcher:
             self._reference(obj, unit, v, block, k, obj.symbol(r.symbol), _s32(addend), target, placed, work,
                             is_primary)
 
-        diffs = [k for k in range(block.size) if k not in skip and ours[k] != retail[k]]
+        span = block.size
+        if is_primary:
+            # past the function's row both sides may hold only fill (our compiler's, retail's assembler `align`):
+            # that is padding between functions, not code, so it is not compared
+            row = self.project.rows.get(addr)
+            size = row['_size'] if row else block.size
+            if size < block.size and is_padding(ours[size:]) and is_padding(retail[size:block.size]):
+                span = size
+        diffs = [k for k in range(span) if k not in skip and ours[k] != retail[k]]
         if diffs:
             if is_primary:
                 v.first = diffs[0] if v.first < 0 else min(v.first, diffs[0])
