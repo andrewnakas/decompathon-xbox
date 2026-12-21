@@ -117,7 +117,7 @@ class Search:
         self.cx = mutators.Ctx(addr, self.text0, seed, folders)
         # what equiv may know of the unit's types: arrays (memset/memcpy extents) and declared types (sign tests)
         self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0))
-        self.mutators = [m for m in mutators.ALL + levers.LEVERS if not only or m.__name__ in only]
+        self.mutators = [m for m in mutators.ALL + (mutators.STEERING if mutators.FAKEMATCH else []) + levers.LEVERS if not only or m.__name__ in only]
         self.out = os.path.join(self.project.workdir(addr), 'search')
         os.makedirs(self.out, exist_ok=True)
         self.logf = open(os.path.join(self.out, 'log.txt'), 'a', encoding='utf-8')

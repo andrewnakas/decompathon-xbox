@@ -1034,7 +1034,8 @@ ENUMERATED = [t1_inplace, t2_byref, t4_decl_move, t4_arg_local, t4_member_local,
 # bare blocks and redundant parentheses are refused by review (legal.py): not sampled
 BANNED = {'mut_wrap_block', 'mut_parenthesise'}
 ALL = ENUMERATED + [sampled(f) for f in SAMPLED if f.__name__ not in BANNED]
-NAMES = {f.__name__: f for f in ALL}
+STEERING = [sampled(f) for f in local_mutations.STEERING_MUTATIONS]   # added by `xbx search --fakematch`
+NAMES = {f.__name__: f for f in ALL + STEERING}
 
 # prior weight per mutator for each diagnosed class (classify.diagnose); default 1
 CLASS_WEIGHTS = {
@@ -1058,9 +1059,16 @@ HINT_WEIGHTS = {'inplace': dict(t1_inplace=5),
 
 # ------------------------------------------------------------------ policy
 
+# set by `xbx search --fakematch`: steering candidates pass policy (the unit then needs a FAKEMATCH note)
+FAKEMATCH = False
+
+
 def policy(body, start_body):
     """(rejected reason or None, flags) of a candidate body."""
     c = '\n'.join(code(l) for l in body.split('\n'))
+    if FAKEMATCH:
+        why = legal.legal(body, start_body, fakematch=True)
+        return (why, []) if why else (None, ['fakematch'])
     if re.search(r'\bvolatile\b', c):
         return 'volatile', []
     if 'noinline' in c:
