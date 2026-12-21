@@ -473,3 +473,36 @@ def test_build_gate_accepts_fill_past_the_row_when_both_sides_are_padding():
     assert not build_gate.padded_tail(project, project.image, FUNC, FUNC, blob)
     project.image.write(FUNC, b'\x90' + CODE[1:] + b'\x8d\x49\x00')  # a difference inside the row
     assert not build_gate.padded_tail(project, project.image, FUNC, FUNC, blob)
+
+
+def test_threads_compiling_the_same_source_do_not_share_a_scratch_file(tmp_path):
+    """Units of one family hold the same text, so the gates' threads can compile one cache key at once."""
+    import threading, types
+    from xbx import match as m
+    src = tmp_path / 'a.cpp'
+    src.write_text('int f(){return 1;}\n')
+    project = types.SimpleNamespace(out=str(tmp_path / 'out'), cflags=[], includes=[], root=str(tmp_path))
+    unit = types.SimpleNamespace(path=str(src), cflags=[])
+    start = threading.Barrier(4)
+
+    class Compiler:
+        msvc = 'fake'
+        def digests(self): return {}
+        def compile(self, source, out, flags, includes):
+            start.wait()                                # every thread is inside the compile at once
+            with open(out, 'wb') as f:
+                f.write(b'OBJ')
+            return ''
+
+    m.forget_digests()
+    results, errors = [], []
+    def run():
+        try:
+            results.append(m.compile_unit(project, Compiler(), unit, cache=False)[0])
+        except Exception as e:                          # the old shared name raised FileNotFoundError here
+            errors.append(e)
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    m.forget_digests()
+    assert errors == [] and results == [b'OBJ'] * 4
