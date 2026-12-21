@@ -29,6 +29,7 @@ import json
 import os
 import struct
 import sys
+import uuid
 from dataclasses import dataclass, field
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
@@ -591,7 +592,9 @@ def compile_unit(project, compiler, unit, source_path=None, cache=True):
         with open(cached, 'rb') as f:
             return f.read(), ''
     os.makedirs(folder, exist_ok=True)
-    scratch = os.path.join(folder, f'{key}.{os.getpid()}.tmp.obj')
+    # Units of one family share their source text, so the gates' worker threads can compile the same key at once:
+    # each compile writes its own scratch file, or one thread's rename takes the file from under the other.
+    scratch = os.path.join(folder, f'{key}.{os.getpid()}.{uuid.uuid4().hex}.tmp.obj')
     try:
         output = compiler.compile(source, scratch, flags, project.includes)
         with open(scratch, 'rb') as f:
