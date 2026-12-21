@@ -146,6 +146,7 @@ def main(argv=None):
     except project_module.ProjectError as e:
         sys.exit(f'error: {e}')
     report = build(project, args.owners)
+    fake = sum(1 for _, path in project.units('matched') if units.load(path).fakematch)
     out = args.output or os.path.join(project.root, 'build', 'report', project.version, 'report.json')
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, 'w', encoding='utf-8', newline='\n') as f:
@@ -154,7 +155,8 @@ def main(argv=None):
     m = report['measures']
     print(f"{out}: {m['matched_functions']}/{m['total_functions']} functions, "
           f"{m['matched_code']}/{m['total_code']} bytes ({m['matched_code_percent']:.3f}% matched, "
-          f"{m['fuzzy_match_percent']:.3f}% fuzzy), {len(report['units'])} unit(s)")
+          f"{m['fuzzy_match_percent']:.3f}% fuzzy), {len(report['units'])} unit(s)"
+          + (f", {fake} matched unit(s) with a FAKEMATCH note" if fake else ''))
 
 
 if __name__ == '__main__':

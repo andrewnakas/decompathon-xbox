@@ -6,6 +6,8 @@ directives a unit may carry.
                                          a special member, or a virtual override (below)
     /* const: 0x10000 */                 a number in the image's address range that is a number, not an address
     /* fuzzy: 87.5 */                    (non-matching tier) the verified similarity score
+    // FAKEMATCH: why                   the unit holds code that steers the compiler, kept and explained;
+                                         only where the project's [rules] fakematch allows it
 
 Most names need no directive: a function or variable called func_XXXXXXXX or
 data_XXXXXXXX carries its address in every decoration the compiler gives it
@@ -36,6 +38,7 @@ from dataclasses import dataclass, field
 CFLAGS = re.compile(r'\A\s*/\*\s*cflags:\s*(.*?)\s*\*/')
 SYM = re.compile(r'^[ \t]*/\*\s*sym:\s*(\S+)\s*=\s*(0[xX][0-9A-Fa-f]+)\s*\*/[ \t]*$', re.M)
 CONST = re.compile(r'^[ \t]*/\*\s*const:\s*(0[xX][0-9A-Fa-f]+)\s*\*/[ \t]*$', re.M)
+FAKEMATCH = re.compile(r'(?://|/\*)[ \t]*FAKEMATCH:[ \t]*([^\n]*?)[ \t]*(?:\*/)?[ \t]*$', re.M)
 FUZZY = re.compile(r'^[ \t]*/\*\s*fuzzy:\s*(\d+(?:\.\d+)?)\s*\*/[ \t]*$', re.M)
 UNIT_ADDRESS = re.compile(r'func_([0-9A-Fa-f]{8})\.(?:cpp|c)$')
 # the identifier comes first in every decoration: optional __imp_, then one of ? _ @
@@ -55,6 +58,7 @@ class Unit:
     consts: set = field(default_factory=set)
     fuzzy: float | None = None
     duplicate_syms: list = field(default_factory=list)
+    fakematch: list = field(default_factory=list)  # the reasons of its FAKEMATCH notes
 
 
 def placeholder(name):
@@ -118,6 +122,7 @@ def parse(text, path='<text>', addr=None):
             unit.duplicate_syms.append(name)
         unit.syms[name] = value
     unit.consts = {int(v, 16) for v in CONST.findall(text)}
+    unit.fakematch = [r.strip() for r in FAKEMATCH.findall(text)]
     m = FUZZY.search(text)
     if m:
         unit.fuzzy = float(m.group(1))

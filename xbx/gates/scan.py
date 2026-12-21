@@ -15,6 +15,10 @@ A unit is plain C++ that the original compiler could have been given. Refused:
     compiler-made stub
   - statements that only steer the compiler: a bare expression statement
     (`m_count;`), a self-assignment (`x = x;`), a do { } while (0) wrapper
+Where the project's [rules] fakematch is on, a unit with a FAKEMATCH note that
+says why (`// FAKEMATCH: retail keeps the loop pad at 0x117100`) may keep the
+steering statements above, `#pragma auto_inline`, `__declspec(noinline)` and the
+flags in fakematch_cflags. Inline assembly, __emit and naked functions stay refused.
 Whether a number written in a unit is really an address is checked on the
 machine code, by the match gate.
 """
@@ -29,7 +33,8 @@ RULES = [
     (re.compile(r'\b(?:__asm|_asm|__asm__|asm)\b'), 'inline assembly is not allowed: write C++'),
     (re.compile(r'\b(?:__emit|_emit)\b'), '__emit is not allowed'),
     (re.compile(r'\bnaked\b'), 'naked functions are not allowed'),
-    (re.compile(r'^[ \t]*#[ \t]*pragma\b(?![ \t]+pack\b)', re.M), '#pragma is not allowed (only #pragma pack)'),
+    (re.compile(r'^[ \t]*#[ \t]*pragma\b(?![ \t]+(?:pack|auto_inline)\b)', re.M), '#pragma is not allowed (only #pragma pack)'),
+    (re.compile(r'^[ \t]*#[ \t]*pragma[ \t]+auto_inline\b', re.M), '#pragma auto_inline steers the compiler: only in a FAKEMATCH unit'),
     (re.compile(r'^[ \t]*#[ \t]*(?:line|import|using)\b', re.M), '#line, #import and #using are not allowed'),
     (re.compile(r'##'), 'token pasting (##) is not allowed'),
     (re.compile(r'\?\?[=/\'()!<>-]|%:|<%|%>|<:|:>'), 'trigraphs and digraphs are not allowed'),
@@ -37,6 +42,10 @@ RULES = [
     (re.compile(r'\bdo\s*\{[^{}]*\}\s*while\s*\(\s*(?:0|false)\s*\)'),
      'a do { } while (0) wrapper only steers the compiler: write the statements'),
 ]
+# the rules a FAKEMATCH unit is excused from, where the project allows FAKEMATCH units
+STEERING = {'#pragma auto_inline steers the compiler: only in a FAKEMATCH unit',
+            'a do { } while (0) wrapper only steers the compiler: write the statements'}
+DECLSPEC_FAKEMATCH = {'noinline'}
 DECLSPEC = re.compile(r'\b(?:__declspec|_declspec)\s*\(\s*([A-Za-z_]\w*)')
 DECLSPEC_OK = {'noreturn', 'novtable', 'align'}
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(.*)$', re.M)
@@ -133,8 +142,17 @@ def scan_text(project, path, text, raw, tier):
         problems.append('a /* cflags: */ comment only works as the very first thing in the file')
     elif units.CFLAGS.match(text) and '*/' not in first_line:
         problems.append('the /* cflags: */ comment must fit on the first line')
+    fake = bool(unit.fakematch) and getattr(project, 'fakematch', False)
+    if unit.fakematch and not getattr(project, 'fakematch', False):
+        problems.append('a FAKEMATCH note needs [rules] fakematch = true in xbx.toml')
+    if any(not why for why in unit.fakematch):
+        problems.append('a FAKEMATCH note must say why: // FAKEMATCH: <what it steers and the retail evidence>')
     for flag in unit.cflags:
-        if flag not in project.allowed_cflags:
+        if flag in project.allowed_cflags or (fake and flag in getattr(project, 'fakematch_cflags', ())):
+            continue
+        if flag in getattr(project, 'fakematch_cflags', ()):
+            problems.append(f'compiler flag {flag} steers the compiler: only in a FAKEMATCH unit')
+        else:
             problems.append(f'compiler flag {flag} is not in the allow-list of xbx.toml')
     for name, addr in unit.syms.items():
         if not name.startswith('??') and not units.is_override(name, addr):
@@ -150,9 +168,11 @@ def scan_text(project, path, text, raw, tier):
 
     code = strip(text)
     for rx, why in RULES:
-        if rx.search(code):
+        if rx.search(code) and not (fake and why in STEERING):
             problems.append(why)
     for m in DECLSPEC.finditer(code):
+        if fake and m.group(1) in DECLSPEC_FAKEMATCH:
+            continue
         if m.group(1) not in DECLSPEC_OK:
             problems.append(f'__declspec({m.group(1)}) is not allowed (only noreturn, novtable, align)')
     for target in includes_of(text):
@@ -165,6 +185,8 @@ def scan_text(project, path, text, raw, tier):
         elif not any(os.path.isfile(os.path.join(base, name.replace('\\', '/'))) for base in project.includes):
             problems.append(f'#include {target}: no such header in the project\'s include directories')
     flat = outside_parentheses(code)
+    if fake:
+        return list(dict.fromkeys(problems))
     for m in BARE.finditer(flat):
         if m.group(1) not in BARE_OK and not declares(flat, m.start()):
             problems.append(f'bare expression statement `{m.group(1)};` does nothing but steer the compiler')

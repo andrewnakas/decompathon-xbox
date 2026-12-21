@@ -101,6 +101,10 @@ class Project:
         self.banner = comp.get('banner', '')
         self.cflags = list(comp.get('cflags', ['/O2']))
         self.allowed_cflags = list(comp.get('allowed_cflags', []))
+        # flags only a unit with a FAKEMATCH note may use, when [rules] fakematch is on
+        self.fakematch_cflags = list(comp.get('fakematch_cflags', []))
+        # [rules] fakematch: a unit may keep code that steers the compiler when a FAKEMATCH note says why
+        self.fakematch = bool(c.get('rules', {}).get('fakematch', False))
         self.includes = [self.path(p) for p in comp.get('includes', ['include'])]
         self.msvc = os.environ.get('XBX_MSVC') or self.path('toolchain/msvc')
         self.wineprefix = os.environ.get('XBX_WINEPREFIX') or self.path('toolchain/wineprefix')

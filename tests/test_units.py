@@ -171,3 +171,44 @@ def test_an_override_named_with_an_alias_is_checked_against_its_address():
     v = match.Verdict(0x114fd0)
     v.links = {'?func_00011C90_4@Object_00114FD0@@UAEXXZ': 0x114fe0}
     assert len(names.conflicts(known, v, _Folded())) == 1
+
+
+class _FakeProject(_Project):
+    fakematch = True
+    fakematch_cflags = ['/Ob1']
+
+
+def fake_problems(text, project=_FakeProject):
+    return scan.scan_text(project(), 'src/funcs/func_00011000.cpp', text, text.encode(), 'matched')
+
+
+def test_a_fakematch_note_excuses_steering_where_the_project_allows_it():
+    note = '// FAKEMATCH: retail keeps the loop pad at 0x11040\n'
+    steering = [
+        'void f() { m_count; }',
+        'void f(int x) { x = x; }',
+        'void f(int x) { do { x++; } while (0); }',
+        '#pragma auto_inline(off)\nvoid g() {}\n#pragma auto_inline(on)\n',
+        '__declspec(noinline) void f();',
+        '/* cflags: /Ob1 */\nint x;',
+    ]
+    for text in steering:
+        if text.startswith('/*'):
+            body = text.replace('*/\n', '*/\n' + note, 1)
+        else:
+            body = note + text
+        assert fake_problems(body) == [], (text, fake_problems(body))
+        # without the note, or where the project does not allow it, each is refused
+        assert fake_problems(text), text
+        assert problems(body), text
+    assert any('[rules] fakematch' in p for p in problems(note + 'int x;'))
+
+
+def test_a_fakematch_note_never_excuses_assembly_and_must_say_why():
+    note = '// FAKEMATCH: steers\n'
+    for text in ('void f() { __asm { nop } }', '__declspec(naked) void f() {}', '#pragma optimize("", off)\n',
+                 '/* cflags: /Od */\nint x;'):
+        body = text.replace('*/\n', '*/\n' + note, 1) if text.startswith('/*') else note + text
+        assert fake_problems(body), text
+    assert any('must say why' in p for p in fake_problems('// FAKEMATCH:\nint x;'))
+    assert units.parse('/* FAKEMATCH: pad at 0x11040 */\nint x;').fakematch == ['pad at 0x11040']
