@@ -195,6 +195,18 @@ def test_size_and_padding():
     assert not v.ok and any(p.startswith('size:') for p in v.problems)
 
 
+def test_fill_past_the_row_is_not_compared_when_both_sides_are_padding():
+    """Retail's assembler `align` filler after the row against our compiler's fill: both are padding."""
+    project = new_project()
+    ours = new_object(code=CODE + b'\xcc\xcc\xcc')
+    linked(project, ours, unit_for())
+    project.image.write(FUNC + len(CODE), b'\x8d\x49\x00')        # lea ecx, [ecx+0]
+    v = verdict(project, ours, unit_for())
+    assert v.ok, v.problems
+    project.image.write(FUNC + len(CODE), b'\x8b\x49\x00')        # code, not fill: still compared
+    assert not verdict(project, ours, unit_for()).ok
+
+
 def test_weak_external_falls_back_to_its_default():
     """A vtable slot naming ??_E (weak) is the ??_G the same object defines."""
     code = bytes.fromhex('c7 01 00000000 c3')        # mov dword [ecx], offset vtable; ret
