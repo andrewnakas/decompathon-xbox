@@ -462,3 +462,14 @@ def test_a_rider_needs_its_name_and_its_matched_unit(tmp_path):
     project, obj = rider_case(tmp_path / 'none', matched=False)
     assert any('matched unit' in p for p in verdict(project, obj, unit_for()).problems)
     assert verdict(project, obj, unit_for(), strict=False).ok
+
+
+def test_build_gate_accepts_fill_past_the_row_when_both_sides_are_padding():
+    project = new_project()
+    blob = CODE + b'\xcc\xcc\xcc'
+    project.image.write(FUNC, CODE + b'\x8d\x49\x00')               # retail: the row, then MASM `align` filler
+    assert build_gate.padded_tail(project, project.image, FUNC, FUNC, blob)
+    project.image.write(FUNC + len(CODE), b'\x8b\x49\x00')         # code past the row, not fill
+    assert not build_gate.padded_tail(project, project.image, FUNC, FUNC, blob)
+    project.image.write(FUNC, b'\x90' + CODE[1:] + b'\x8d\x49\x00')  # a difference inside the row
+    assert not build_gate.padded_tail(project, project.image, FUNC, FUNC, blob)
