@@ -614,6 +614,9 @@ def cmd_blocks(a):
 
 
 def cmd_search(a):
+    if getattr(a, 'fakematch', False):
+        from . import mutators
+        mutators.FAKEMATCH = True
     from . import search
     only = set(a.only.split(',')) if a.only else None
     try:
@@ -766,6 +769,9 @@ def parser():
     q.add_argument('--also', nargs='+', metavar='FILE', help='more starting points (other drafts of the same unit)')
     q.add_argument('--ancestors', type=int, default=4, metavar='N',
                    help='also start from the N best variants of the function in the ledger (default 4)')
+    q.add_argument('--fakematch', action='store_true',
+                   help='also keep steering variants (volatile, wrap blocks, alias temporaries, reads, noinline); '
+                        'a result needs a // FAKEMATCH: note and a project that allows it')
     q = sub.add_parser('search-all')
     q.add_argument('--list', required=True, metavar='FILE',
                    help='one function per line: ADDR [START_FILE [ALSO_FILE...]] (the extra files go to --also); # starts a comment')

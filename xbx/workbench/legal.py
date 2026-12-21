@@ -261,9 +261,26 @@ def _no_effect(body):
     return n
 
 
-def legal(body, start, types=()):
-    """None, or why review would refuse this rewrite of the start."""
+# what a FAKEMATCH unit still may not add (the project's [rules] fakematch)
+FAKEMATCH_WORDS = ('inline assembly', 'naked', 'goto', 'static data')
+
+
+def legal(body, start, types=(), fakematch=False):
+    """None, or why review would refuse this rewrite of the start. With
+    fakematch, steering forms pass (the unit will carry a FAKEMATCH note);
+    assembly, naked functions and a dropped call or store are still refused."""
     c, c0 = _code(body), _code(start)
+    if fakematch:
+        for what, pat in WORDS:
+            if what in FAKEMATCH_WORDS and len(re.findall(pat, c, re.M)) > len(re.findall(pat, c0, re.M)):
+                return what
+        calls, stores = _effects(body)
+        calls0, stores0 = _effects(start)
+        if calls0 - calls:
+            return 'a call is dropped: ' + ','.join(sorted(calls0 - calls))
+        if stores0 - stores:
+            return 'a store is dropped: ' + ','.join(sorted(stores0 - stores))
+        return None
     for what, pat in WORDS:
         if len(re.findall(pat, c, re.M)) > len(re.findall(pat, c0, re.M)):
             return what
