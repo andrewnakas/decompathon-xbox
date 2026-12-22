@@ -126,12 +126,18 @@ def _hide(m):
     return s[0] + ' ' * (len(s) - 2) + s[0] if len(s) > 1 and s[-1] == s[0] else s[0] + ' ' * (len(s) - 1)
 
 
-@functools.lru_cache(maxsize=1 << 16)
 def code(text):
     """text (a line, or several) for scanning: // comments dropped, /* */
     comments and the contents of literals replaced by spaces, so that what is
     left of a line keeps its columns."""
-    return _LEXEME.sub(_hide, text) if ('/' in text or '"' in text or "'" in text) else text
+    if not ('/' in text or '"' in text or "'" in text):
+        return text
+    return _code_of(text) if len(text) < 300 else _LEXEME.sub(_hide, text)      # whole bodies are not kept
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def _code_of(text):
+    return _LEXEME.sub(_hide, text)
 
 
 def indent(line):

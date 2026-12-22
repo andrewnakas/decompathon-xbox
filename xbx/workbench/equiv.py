@@ -37,7 +37,7 @@ types of the unit) a whole-array sizeof is resolved, and in a condition
 equivalent(a, b) -> (True | False | None, why): None when either body uses
 something the reader does not handle (goto, labels, inline asm, ...).
 """
-import functools, re
+import functools, hashlib, itertools, random, re, time
 
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9a-fA-F]+[uUlL]*|\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?'
                    r'|\.\d+(?:[eE][-+]?\d+)?[fFlL]?|\d+(?:[eE][-+]?\d+)?[uUlLfF]*|[A-Za-z_]\w*|->|\+\+|--|<<=|>>=|<<|>>'
@@ -60,6 +60,84 @@ class Unsupported(Exception):
 
 class TooMany(Exception):
     pass
+
+
+class OutOfTime(Exception):
+    """The caller's time limit passed. Unlike TooMany it says nothing about the body, so it is not cached."""
+
+
+# Values share their parts: `x += x;` thirty times is thirty nodes and, written out, 2^30. Whatever walks
+# or prints a value as a tree must therefore be bounded (0x28C60: a repr of its paths, wanted only to word
+# a refusal, took 30 MB a second).
+MAX_NODES = 400_000        # distinct parts one check may look at (~200 bytes each)
+SMALL = 12                 # a value of fewer nodes is walked again rather than kept
+MAX_TREE = 100_000         # nodes of one value written out: hashing and comparing it costs this much
+
+
+class Order:
+    """A total order on value trees (key), linear in their distinct parts, and the bounds of one check."""
+
+    def __init__(self, until=None):
+        self.until = until         # time.monotonic() after which OutOfTime is raised
+        self.steps = 0
+        self.keys = {}             # id -> (value, key, nodes written out); holding the value keeps its id its own
+        self.values = {}           # key -> the one object that stands for the value (same)
+        self.canonical = set()     # ids of the values among them that canon gave
+
+    def tick(self):
+        if self.until is not None and time.monotonic() > self.until:
+            raise OutOfTime('time limit')
+        if len(self.keys) > MAX_NODES:
+            raise TooMany(f'more than {MAX_NODES} parts')
+
+    def node(self, v):
+        known = self.keys.get(id(v))
+        if known is not None:
+            return known
+        if not isinstance(v, (tuple, frozenset)):
+            return v, repr(v).encode('utf-8', 'replace'), 1
+        known = self.measure(v)
+        if known[2] >= SMALL:
+            self.keys[id(v)] = known
+        return known
+
+    def measure(self, v):
+        self.steps += 1
+        if self.steps % 4096 == 0:
+            self.tick()
+        parts = [self.node(x) for x in v]
+        keys = [k for _, k, _ in parts]
+        h = hashlib.blake2b(b't' if isinstance(v, tuple) else b's', digest_size=12)
+        for k in keys if isinstance(v, tuple) else sorted(keys):
+            h.update(b'%d:' % len(k) + k)
+        size = 1 + sum(n for _, _, n in parts)
+        if size > MAX_TREE and isinstance(v, tuple) and v[:1] != ('loop',):
+            raise TooMany(f'a value of more than {MAX_TREE} nodes')
+        return v, h.digest(), size
+
+    def key(self, v):
+        return self.node(v)[1]
+
+    def same(self, v):
+        """The one object kept for every value equal to v: a body reads the same few thousand values
+        hundreds of thousands of times."""
+        known = self.keys.get(id(v))
+        if known is None:
+            known = self.measure(v)
+            if known[2] < SMALL:
+                return v
+            first = self.values.get(known[1])
+            if first is not None:
+                return first
+            self.keys[id(v)] = known
+        return self.values.setdefault(known[1], v)
+
+
+_order = Order()
+
+
+def order_key(v):
+    return _order.key(v)
 
 
 def strip_comments(text):
@@ -1048,12 +1126,21 @@ def canon(v):
     """A canonical form of a value tree (hashable)."""
     if not isinstance(v, tuple) or not v:
         return v
+    if id(v) in _order.canonical:
+        return v
+    c = _order.same(_canon(v))
+    if id(c) in _order.keys:              # kept, so its id stays its own
+        _order.canonical.add(id(c))
+    return c
+
+
+def _canon(v):
     k = v[0]
     if k == 'bin' and len(v) == 4 and isinstance(v[1], str):
         op, a, b = v[1], canon(v[2]), canon(v[3])
         if op in ('>', '>='):
             op, a, b = {'>': '<', '>=': '<='}[op], b, a
-        if op in COMMUTATIVE and repr(a) > repr(b):
+        if op in COMMUTATIVE and order_key(a) > order_key(b):
             a, b = b, a
         return ('bin', op, a, b)
     if k == 'cast' and len(v) == 3 and _int32(v[1]):
@@ -1147,13 +1234,13 @@ class State:
         return s
 
     def flush(self):
-        for lv in sorted(self.stores, key=repr):
+        for lv in sorted(self.stores, key=order_key):
             self.effects.append(('store', lv, self.stores[lv]))
         self.stores = {}
 
     def signature(self):
         self.flush()
-        conds = tuple(sorted(set(self.conds), key=repr))
+        conds = tuple(sorted(set(self.conds), key=order_key))
         return (conds, tuple(self.effects), self.ret)
 
 
@@ -1217,11 +1304,11 @@ class Runner:
         if e[0] == 'idx':
             base = e[1]
             if base[0] == 'id' and base[1] in self.locals and base[1] in self.arrays:
-                return ('local', base[1] + '[' + repr(self.value(e[2], s)) + ']')
+                return ('local', base[1] + self.element(e[2], s))
             if base[0] == 'mem' and not base[3]:
                 inner = self.lvalue(base, s)
                 if inner[0] == 'local':
-                    return ('local', inner[1] + '[' + repr(self.value(e[2], s)) + ']')
+                    return ('local', inner[1] + self.element(e[2], s))
             return ('mem', ('idx', self.value(base, s), self.value(e[2], s)))
         if e[0] == 'un' and e[1] == '*':
             seen = self.view(e)
@@ -1231,6 +1318,10 @@ class Runner:
         if e[0] == 'cast':
             return self.lvalue(e[2], s)
         raise Unsupported(f'lvalue {e[0]}')
+
+    def element(self, i, s):
+        v = self.value(i, s)
+        return f'[{v[1]}]' if v[0] == 'num' else f'[{order_key(v).hex()}]'
 
     def read(self, lv, s):
         if lv[0] == 'local':
@@ -1245,9 +1336,10 @@ class Runner:
         place = canon(lv[1])
         if place in s.stores:
             return s.stores[place]
-        return ('read', place, tag(place, s))
+        return _order.same(('read', place, tag(place, s)))
 
     def write(self, lv, v, s):
+        order_key(v)               # refuses a value too big to handle before it is stored
         if lv[0] == 'local':
             s.env[lv[1]] = v
             # writing a whole struct local forgets its members
@@ -1358,13 +1450,14 @@ class Runner:
                             nxt.append((s3, [v] + done))
                     args_states = nxt
                 for s2, args in args_states:
+                    order_key(tuple(args))
                     s2.flush()
                     given = self.given((f, tuple(args)), s2)
                     s2.effects.append(('call', f, tuple(args)))
                     bump(s2)
                     for n in given:
                         self.write(('local', n), ('out', n, s2.version['calls']), s2)
-                    out.append((s2, ('result', f, tuple(args), s2.version['calls'])))
+                    out.append((s2, _order.same(('result', f, tuple(args), s2.version['calls']))))
             return out
         if k == 'asg':
             out = []
@@ -1397,7 +1490,7 @@ class Runner:
                 s2.flush()
                 s2.effects.append(('new', e[1], tuple(args)))
                 bump(s2)
-                out.append((s2, ('newobj', e[1], tuple(args), s2.version['calls'])))
+                out.append((s2, _order.same(('newobj', e[1], tuple(args), s2.version['calls']))))
             return out
         if k == 'delete':
             out = []
@@ -1486,6 +1579,7 @@ class Runner:
                 _ids(st, acc)
             later.reverse()
         for k, st in enumerate(stmts):
+            _order.tick()
             live = [s for s in states if not s.done and not s.flow]
             rest = [s for s in states if s.done or s.flow]
             if not live:
@@ -1560,6 +1654,7 @@ class Runner:
                         nxt.append(s1)
                     else:
                         for s2, v in self.values(init, s1):
+                            order_key(v)
                             s2.env[name] = v
                             nxt.append(s2)
                 states = nxt
@@ -1757,7 +1852,7 @@ class Runner:
                 for x, p in split:
                     y = x.copy()
                     y.flush()
-                    tests.add((tuple(sorted(set(y.conds[entry_conds:]), key=repr)), tuple(y.effects[mark:]), p))
+                    tests.add((tuple(sorted(set(y.conds[entry_conds:]), key=order_key)), tuple(y.effects[mark:]), p))
                 tests, first = frozenset(tests), [x for x, p in split if p]
             for b in first:
                 for r in self.run([body], [b]):
@@ -1768,11 +1863,11 @@ class Runner:
                     if not r.done and not r.flow and k == 'do':
                         for x, p in self.cond_split(c, r):
                             x.flush()
-                            sigs.add((tuple(sorted(set(x.conds[entry_conds:]), key=repr)), tuple(x.effects[mark:]),
+                            sigs.add((tuple(sorted(set(x.conds[entry_conds:]), key=order_key)), tuple(x.effects[mark:]),
                                       'exit' if not p else 'again', x.ret))
                         continue
                     r.flush()
-                    sigs.add((tuple(sorted(set(r.conds[entry_conds:]), key=repr)), tuple(r.effects[mark:]),
+                    sigs.add((tuple(sorted(set(r.conds[entry_conds:]), key=order_key)), tuple(r.effects[mark:]),
                               'break' if r.flow == 'break' else ('return' if r.done else 'again'), r.ret))
             after = s0.copy()
             after.flush()
@@ -1854,12 +1949,12 @@ def merge(states):
                 for c2 in keys[i + 1:]:
                     d = c1 ^ c2
                     if len(d) == 2:
-                        (a1, p1), (a2, p2) = sorted(d, key=repr)
+                        (a1, p1), (a2, p2) = sorted(d, key=order_key)
                         if a1 == a2 and p1 != p2:
                             st = conds.pop(c1)
                             conds.pop(c2)
                             nc = c1 & c2
-                            st.conds = sorted(nc, key=repr)
+                            st.conds = sorted(nc, key=order_key)
                             conds[frozenset(nc)] = st
                             changed = True
                             break
@@ -1882,20 +1977,23 @@ class Fork(Exception):
 # A search compares every candidate with one start, and never scores a text twice: the start is the
 # only summary worth keeping. A summary of a long body with many paths takes ~30 MB (0x131720: 1158
 # paths), so 256 of them filled a 2 GB memgate cap within two minutes of a search.
-SUMMARY_CACHE = 8
+SUMMARY_CACHE = 2
 
 
 @functools.lru_cache(maxsize=SUMMARY_CACHE)
 def _summary(body, types, facts):
     try:
-        return summary_uncached(body, types, facts), None
+        return summary_uncached(body, types, facts), None      # OutOfTime passes: it is not kept
     except (Unsupported, TooMany, RecursionError, IndexError, Fork) as e:
         return None, e
 
 
-def summary(body, types=(), facts=None):
+def summary(body, types=(), facts=None, until=None):
     """The set of path signatures of a body (see the module text); cached. facts: a Facts, for
-    the forms whose meaning depends on types (memset/memcpy extents, sign-bit tests)."""
+    the forms whose meaning depends on types (memset/memcpy extents, sign-bit tests). until: a
+    time.monotonic() after which OutOfTime is raised."""
+    global _order
+    _order = Order(until)
     sig, e = _summary(body, tuple(sorted(types)), facts)
     if e is not None:
         raise e
@@ -1930,45 +2028,67 @@ def outcomes(sigs):
 def same_logic(oa, ob, samples=4096):
     """Whether every assignment of the condition atoms reaches the same outcomes in both: the
     conditions compared as formulas, so the order and the spelling of the tests do not matter."""
-    import itertools, random
-    atoms = sorted({a for o in (oa, ob) for cs in o.values() for c in cs for a, _ in c}, key=repr)
+    atoms = sorted({a for o in (oa, ob) for cs in o.values() for c in cs for a, _ in c}, key=order_key)
     if not atoms:
         return set(oa) == set(ob)
     index = {a: n for n, a in enumerate(atoms)}
-    def compile_(o):
-        return [(key, [[(index[a], p) for a, p in c] for c in cs]) for key, cs in o.items()]
+
+    def compile_(o):            # a conjunction as (its atoms, their values), two numbers
+        return [(key, [(sum(1 << i for i in {index[a] for a, _ in c}), sum(1 << i for i in {index[a] for a, p in c if p}))
+                       for c in cs if len({a for a, _ in c}) == len(c)]) for key, cs in o.items()]
     ca, cb = compile_(oa), compile_(ob)
+
     def reach(c, bits):
-        return frozenset(key for key, cs in c if any(all(bits[i] == p for i, p in conj) for conj in cs))
+        return {n for n, (_, cs) in enumerate(c) if any(bits & mask == value for mask, value in cs)}
+    number = {key: n for n, (key, _) in enumerate(ca)}
+    cb.sort(key=lambda kc: number.get(kc[0], len(number)))       # the same outcome, the same number
+    if [k for k, _ in ca] != [k for k, _ in cb]:
+        return False
     if len(atoms) <= 12:
-        space = itertools.product((False, True), repeat=len(atoms))
+        space = range(1 << len(atoms))
     else:
         rng = random.Random(len(atoms))
-        space = ([rng.random() < 0.5 for _ in atoms] for _ in range(samples))
-    for bits in space:
+        # random values alone reach no path of many conditions: also the values each path asks for
+        paths = [x for _, cs in ca + cb for x in cs][:samples]
+        space = itertools.chain((rng.getrandbits(len(atoms)) for _ in range(samples)),
+                                (rng.getrandbits(len(atoms)) & ~mask | value for mask, value in paths))
+    for n, bits in enumerate(space):
+        if n % 64 == 0:
+            _order.tick()
         if reach(ca, bits) != reach(cb, bits):
             return False
     return True
 
 
-def equivalent(a, b, types=(), facts=None):
-    """(True | False | None, why)."""
+def equivalent(a, b, types=(), facts=None, until=None):
+    """(True | False | None, why). None: not provable, because a body is not readable, has too many paths or too
+    big values (MAX_PATHS, MAX_NODES, MAX_TREE), or time.monotonic() passed `until`."""
+    sides = []
+    for body, name in ((a, 'start'), (b, 'candidate')):
+        try:
+            sides.append(summary(body, types, facts, until))
+        except OutOfTime:
+            return None, 'out of time'
+        except (Unsupported, TooMany, RecursionError, IndexError, Fork) as e:
+            return None, f'{name} not read: {type(e).__name__} {e}'
     try:
-        sa = summary(a, types, facts)
-    except (Unsupported, TooMany, RecursionError, IndexError, Fork) as e:
-        return None, f'start not read: {type(e).__name__} {e}'
-    try:
-        sb = summary(b, types, facts)
-    except (Unsupported, TooMany, RecursionError, IndexError, Fork) as e:
-        return None, f'candidate not read: {type(e).__name__} {e}'
+        return _compare(*sides)
+    except (TooMany, RecursionError) as e:
+        return None, f'not compared: {type(e).__name__} {e}'
+    except OutOfTime:
+        return None, 'out of time'
+
+
+def _compare(sa, sb):
     if sa == sb:
         return True, ''
     oa, ob = outcomes(sa), outcomes(sb)
-    if set(oa) == set(ob) and same_logic(oa, ob):
-        return True, ''
     if set(oa) == set(ob):
-        return False, 'a path is taken under other conditions'
-    return False, describe(sa - sb, sb - sa)
+        return (True, '') if same_logic(oa, ob) else (False, 'a path is taken under other conditions')
+    try:
+        return False, describe(sa - sb, sb - sa)
+    except (TooMany, RecursionError):
+        return False, 'the paths differ'
 
 
 def describe(only_a, only_b):
@@ -1976,7 +2096,7 @@ def describe(only_a, only_b):
     def effects(sig):
         return {e for e in sig[1]}
     if only_a and only_b:
-        a = sorted(only_a, key=repr)[0]
+        a = sorted(only_a, key=order_key)[0]
         b = min(only_b, key=lambda x: (len(set(x[0]) ^ set(a[0])), len(set(x[1]) ^ set(a[1])) + (x[2] != a[2])))
         if a[2] != b[2]:
             return f'a path returns another value: {show(a[2])} -> {show(b[2])}'

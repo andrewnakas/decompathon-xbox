@@ -187,3 +187,48 @@ def test_a_parameter_taken_by_reference_is_written_by_the_call():
     start = '\n    int total = 0;\n    func_0001AAB0(total, 1);\n    g(total);\n'
     early = '\n    int total = 0;\n    int copy = total;\n    func_0001AAB0(total, 1);\n    g(copy);\n'
     assert equiv.equivalent(start, early, facts=known)[0] is False
+
+
+# ---------------------------------------------------------------- the check's own bounds
+
+DOUBLED = '\n    int x = a;\n' + '    x += x;\n' * 40 + '    p->y = x;\n    return x;\n'
+
+
+def test_equiv_gives_up_on_a_value_that_is_huge_written_out():
+    # 40 nodes, 2^40 written out: hashing, comparing or printing it would never end
+    same_, why = equiv.equivalent(DOUBLED, DOUBLED.replace('p->y', 'p->z'))
+    assert same_ is None and 'TooMany' in why
+
+
+def test_equiv_words_a_refusal_without_printing_the_paths():
+    # jsrf 28C60: a repr of every path, wanted only to say what differs, grew by 30 MB a second
+    class Loud(tuple):
+        def __repr__(self):
+            raise AssertionError('a value was printed whole')
+    a = frozenset({((), (Loud(('store', ('id', 'x'), ('num', 1))),), None)})
+    b = frozenset({((), (Loud(('store', ('id', 'x'), ('num', 2))),), None)})
+    assert equiv.describe(a, b) == 'a path changes the store x = 1 to the store x = 2'
+
+
+def test_equiv_stops_at_its_time_limit_and_does_not_remember_it():
+    start = '\n    f(a);\n    return a;\n'
+    equiv._summary.cache_clear()
+    assert equiv.equivalent(start, start, until=0) == (None, 'out of time')
+    assert equiv.equivalent(start, start) == (True, '')
+
+
+def test_equiv_bounds_the_parts_it_keeps(monkeypatch):
+    monkeypatch.setattr(equiv, 'MAX_NODES', 50)
+    equiv._summary.cache_clear()
+    long = '\n    int x = a;\n' + ''.join(f'    x = x * {n} + f(x);\n' for n in range(2, 60)) + '    return x;\n'
+    assert equiv.equivalent(long, long)[0] is None
+    equiv._summary.cache_clear()
+
+
+def test_equiv_tells_paths_of_many_conditions_apart():
+    # more atoms than can be tried in full: random values alone never take a path of 20 conditions
+    def body(last):
+        return '\n' + ''.join(f'    if (a{n})\n    {{\n        return 0;\n    }}\n' for n in range(20)) \
+            + f'    if ({last})\n    {{\n        return 1;\n    }}\n    return 2;\n'
+    assert equiv.equivalent(body('b'), body('b != 0'))[0] is True
+    assert equiv.equivalent(body('b'), body('!b'))[0] is False

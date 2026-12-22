@@ -3,6 +3,7 @@ replaced by a scoring function over the text. No game file, no compiler."""
 import difflib
 import os
 import struct
+import time
 import types
 
 import pytest
@@ -107,14 +108,14 @@ def test_search_reaches_a_match_two_rewrites_away_and_writes_it(bench):
     assert best.v['match'] == 1
     assert best.body == bench.target
     # the result is a whole unit: the start's text around the new body, the helper it calls before the function
-    assert best.text.startswith(UNIT[:UNIT.index('void Node::func_00011070()')])
-    assert best.text.index('value_00011070(T const &member)') < best.text.index('void Node::func_00011070()')
-    assert mutators.body_of(best.text, ADDR) == bench.target
+    assert s.full(best.body).startswith(UNIT[:UNIT.index('void Node::func_00011070()')])
+    assert s.full(best.body).index('value_00011070(T const &member)') < s.full(best.body).index('void Node::func_00011070()')
+    assert mutators.body_of(s.full(best.body), ADDR) == bench.target
     # written, logged and recorded
     written = sorted(p.name for p in bench.out.iterdir())
     assert written[-1] == 'log.txt' and written[0].startswith('best_0001') and len(written) >= 2
     last = sorted(bench.out.glob('best_*.cpp'))[-1]
-    assert last.read_text() == best.text
+    assert last.read_text() == s.full(best.body)
     assert any(l.startswith('== search 00011070 start lock') and 'classes semantic' in l for l in lines)
     assert any(l.startswith('== done 00011070') and '-> best MATCH' in l for l in lines)
     assert (bench.out / 'log.txt').read_text().count('\n') == len(lines)
@@ -126,10 +127,10 @@ def test_search_reaches_a_match_two_rewrites_away_and_writes_it(bench):
 
 def test_a_match_the_equivalence_check_could_not_read_is_unchecked(bench, monkeypatch):
     real = search.equiv.summary
-    def summary(body, types=(), facts=None):
+    def summary(body, types=(), facts=None, until=None):
         if body == bench.start:
             raise search.equiv.Unsupported("trailing ['new', '(', '0x6c']")
-        return real(body, types, facts)
+        return real(body, types, facts, until)
     monkeypatch.setattr(search.equiv, 'summary', summary)
     lines = []
     s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
@@ -148,9 +149,10 @@ def test_a_match_that_declares_an_address_otherwise_is_a_conflict(bench, monkeyp
     seen = []
     monkeypatch.setattr(search, 'declaration_conflicts', lambda addr, text: seen.append(text) or [clash])
     lines = []
-    best = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
-                         log=lines.append).run()
-    assert best.v['match'] == 1 and seen == [best.text]
+    s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
+                      log=lines.append)
+    best = s.run()
+    assert best.v['match'] == 1 and seen == [s.full(best.body)]
     assert any(l.startswith('== done 00011070') and '-> best MATCH CONFLICT in' in l for l in lines)
     r = cli.search_result('\n'.join(lines))
     assert r['best'] == 'MATCH CONFLICT' and r['conflicts'] == [clash]
@@ -205,7 +207,7 @@ def test_search_stops_where_the_body_is_not_what_differs(bench, monkeypatch):
 def clock(monkeypatch):
     """search.py's clock, moved on by hand: a slow step is one that moves it."""
     now = [1000.0]
-    monkeypatch.setattr(search, 'time', types.SimpleNamespace(time=lambda: now[0], strftime=lambda f: '00:00:00 '))
+    monkeypatch.setattr(search, 'time', types.SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic, strftime=lambda f: '00:00:00 '))
     return now
 
 
@@ -237,10 +239,10 @@ def test_the_time_limit_is_checked_between_the_candidates_of_a_round(bench, cloc
     checks = []
     real = search.equiv.equivalent
 
-    def equivalent(a, b, facts=None):            # a slow equivalence check, as on a long body
+    def equivalent(a, b, **how):                 # a slow equivalence check, as on a long body
         checks.append(b)
         clock[0] += 30
-        return real(a, b, facts=facts)
+        return real(a, b, **how)
     monkeypatch.setattr(search.equiv, 'equivalent', equivalent)
     s = search.Search(ADDR, seconds=100, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
                       log=lambda l: None)
@@ -366,3 +368,36 @@ def test_ablation_does_not_split_a_moved_statement():
     # a rewrite of a line and its revert are both fine
     split = 'int a = f();\ng();\nint b = h();\nint r = a;\nr += b;\nreturn r;'
     assert search.same_lines(start, start, split) and search.same_lines(split, start, split)
+
+
+def test_a_start_too_slow_to_check_is_searched_unchecked_and_its_match_is_checked_at_the_end(bench, monkeypatch):
+    # jsrf 28C60: one check took 14 s, so a search compared a handful of candidates in all
+    real = search.equiv.summary
+
+    def summary(body, types=(), facts=None, until=None):
+        if until is not None and until < time.monotonic() + search.CHECK_SECONDS + 1:
+            raise search.equiv.OutOfTime('time limit')
+        return real(body, types, facts, until)
+    monkeypatch.setattr(search.equiv, 'summary', summary)
+    lines = []
+    s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'}, log=lines.append)
+    best = s.run()
+    assert best.v['match'] == 1 and s.checked
+    assert any('cannot read the start (OutOfTime' in l for l in lines)
+    assert any('-> best MATCH in' in l for l in lines)
+
+
+def test_a_search_keeps_a_bounded_number_of_states_and_candidates(bench, monkeypatch):
+    monkeypatch.setattr(search, 'POOL', 20)
+    monkeypatch.setattr(search, 'PENDING_BYTES', 1000)
+    s = search.Search(ADDR, seconds=60, beam=2, seed=1, only={'loop_forms', 't2_byref'}, log=lambda l: None)
+    s.w = {m.__name__: 1.0 for m in s.mutators}
+    st = s.begin()
+    v = dict(st.v)
+    states = [st] + [s.admit(st.body + f'// {n}\n', dict(v, dist=v['dist'] + n), st, '') for n in range(1, 60)]
+    for x in states:
+        s.neighbours(x)
+    kept = s.beam()
+    assert kept == states[:2] and len(s.pool) == 5
+    assert all(x.pending for x in kept) and all(x.pending is None for x in states[2:5])
+    assert s.neighbours(states[5])                # made again when it comes back
