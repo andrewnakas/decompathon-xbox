@@ -2,16 +2,17 @@
 mutator success rates per diff class come from here.
 
 The file is <project.out>/xbx.db (build/xbx/xbx.db unless XBX_OUT says
-otherwise). Three tables:
+otherwise). Four tables:
 
     variant(va, hash, parent, origin, note, t, ok, match, lock, dist, sem, frame, first, error, path)
     code(va, hash, cdist, csem)
+    jumps(va, hash, jdist)
     fact(va, key, value, t)
 
 variant keeps the 15 columns the pinned xbx writes by position (`insert into
 variant values (15 ?)`), so a ledger the workbench has used still works with
 the pinned `xbx diff` / `try`. The code-only measures (metrics.code_vector)
-live in their own table, keyed like variant. A ledger an earlier workbench
+live in tables of their own, keyed like variant. A ledger an earlier workbench
 widened with cdist / csem columns is moved back on open.
 
 va is the function's address. ok is 0 when the variant did not compile, and
@@ -54,6 +55,7 @@ def db():
             error text, path text, primary key (va, hash))''')
         _db.execute('create table if not exists code(va integer, hash text, cdist integer, csem integer, '
                     'primary key (va, hash))')
+        _db.execute('create table if not exists jumps(va integer, hash text, jdist integer, primary key (va, hash))')
         _narrow(_db)
         _db.execute('create table if not exists fact(va integer, key text, value text, t real, primary key (va, key))')
     return _db
@@ -80,8 +82,9 @@ def digest(text, salt=''):
 
 def get(va, h):
     with _lock:
-        r = db().execute('select v.ok, v.match, v.lock, v.dist, v.sem, v.frame, v.first, v.error, c.cdist, c.csem '
+        r = db().execute('select v.ok, v.match, v.lock, v.dist, v.sem, v.frame, v.first, v.error, c.cdist, c.csem, j.jdist '
                          'from variant v left join code c on c.va = v.va and c.hash = v.hash '
+                         'left join jumps j on j.va = v.va and j.hash = v.hash '
                          'where v.va=? and v.hash=?', (va, h)).fetchone()
     if not r:
         return None
@@ -91,6 +94,8 @@ def get(va, h):
              problems=r[7].split('\n') if r[7] else [])
     if r[8] is not None:
         v['cdist'], v['csem'] = r[8], r[9]
+    if r[10] is not None:
+        v['jdist'] = r[10]
     return v
 
 
@@ -111,6 +116,10 @@ def put(va, h, v, parent=None, origin='', note='', path=None):
                          (va, h, v['cdist'], v.get('csem')))
         else:
             db().execute('delete from code where va=? and hash=?', (va, h))
+        if v.get('jdist') is not None:
+            db().execute('insert or replace into jumps (va, hash, jdist) values (?,?,?)', (va, h, v['jdist']))
+        else:
+            db().execute('delete from jumps where va=? and hash=?', (va, h))
         db().commit()
 
 

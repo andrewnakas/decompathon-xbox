@@ -315,8 +315,10 @@ therefore in that brace style: carry the change into the unit by hand.
   The mutators are weighted by the classes and observations of the starting
   diff and by how often each has improved its parent across every function in
   the ledger.
-- The beam keeps the N best bodies by (match, `cdist`, `csem`, `dist`, `sem`,
-  `lock`). `cdist` and `csem` are `dist` and `sem` over the code before the
+- The beam keeps the N best bodies by (match, `cdist`, `csem`, `jdist`, `dist`,
+  `sem`, `lock`). `jdist` is `cdist` without the jumps whose target is the same
+  instruction at another offset; the log gives it where it differs, since a long
+  function with a few bytes too many has a `dist` that is mostly such jumps. `cdist` and `csem` are `dist` and `sem` over the code before the
   first switch table: a jump table or byte map decodes as instructions
   (`jg ADDR`, `adc al, [eax]`) and its relocated entries differ until the
   function matches, which no rewrite of the body changes.

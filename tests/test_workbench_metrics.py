@@ -210,7 +210,7 @@ def pinned_put(db_path, va, h):
 
 
 def test_ledger_stays_writable_by_the_pinned_xbx(book, tmp_path):
-    v = dict(match=0, lock=3, dist=2, sem=1, frame=0, first=0x1c, problems=[], cdist=1, csem=0)
+    v = dict(match=0, lock=3, dist=2, sem=1, frame=0, first=0x1c, problems=[], cdist=1, csem=0, jdist=1)
     book.put(BASE, 'a' * 16, v)
     assert book.get(BASE, 'a' * 16) == v
     book.use(None)
@@ -249,3 +249,22 @@ def test_ledger_facts(book):
     book.set_fact(BASE, 'classes', ['regs', 'stack'])
     assert book.fact(BASE, 'classes') == ['regs', 'stack']
     assert book.fact(BASE + 4, 'classes', []) == []
+
+
+def test_jumps_whose_target_only_moved_are_left_out():
+    # test eax,eax; je END; test ecx,ecx; je END; inc eax; END: ret   and ours with a nop after the first jump
+    retail = bytes.fromhex('85c0' '7405' '85c9' '7401' '40' 'c3')
+    ours = bytes.fromhex('85c0' '7406' '90' '85c9' '7401' '40' 'c3')
+    none = frozenset()
+    v = metrics.code_vector(verdict(ours, retail, mask=none), FLOOR)
+    assert v['cdist'] == 3 and v['jdist'] == 1                  # the nop alone; both jumps go to the ret
+    other = bytes.fromhex('85c0' '7406' '90' '85c9' '7400' '40' 'c3')
+    assert metrics.code_vector(verdict(other, retail, mask=none), FLOOR)['jdist'] == 2      # the second jump goes to the inc
+    assert metrics.code_vector(verdict(retail, retail, mask=none), FLOOR)['jdist'] == 0
+
+
+def test_moved_jumps_break_ties_only():
+    a = dict(match=0, lock=9, dist=5, sem=2, cdist=5, csem=2, jdist=3)
+    assert metrics.key(a) < metrics.key(dict(a, jdist=4)) < metrics.key(dict(a, cdist=6, jdist=0))
+    old = {k: v for k, v in a.items() if k != 'jdist'}          # recorded before there was one
+    assert metrics.key(a) < metrics.key(old)

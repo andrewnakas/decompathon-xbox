@@ -41,7 +41,8 @@ def fmt(v):
     if v['match']:
         return 'MATCH'
     first = f"+{v['first']:#x}" if v['first'] >= 0 else '-'
-    return f"lock {v['lock']:4d}  dist {v['dist']:4d}  sem {v['sem']:3d}  frame {v['frame']:+d}  first {first}"
+    moved = f"  without moved jumps {v['jdist']}" if v.get('jdist') is not None and v['jdist'] < v['dist'] else ''
+    return f"lock {v['lock']:4d}  dist {v['dist']:4d}  sem {v['sem']:3d}  frame {v['frame']:+d}  first {first}{moved}"
 
 
 def why(v, indent='    '):

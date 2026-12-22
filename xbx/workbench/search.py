@@ -68,6 +68,8 @@ def fmt(v):
     code = ''
     if v.get('cdist') is not None and (v['cdist'], v.get('csem')) != (v['dist'], v['sem']):
         code = f" (code only: dist {v['cdist']} sem {v['csem']})"
+    if v.get('jdist') is not None and v['jdist'] != v.get('cdist', v['dist']):
+        code += f" (without moved jumps: {v['jdist']})"
     return f"lock {v['lock']} dist {v['dist']} sem {v['sem']}{code}"
 
 

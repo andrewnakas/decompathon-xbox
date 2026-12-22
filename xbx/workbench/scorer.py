@@ -145,7 +145,7 @@ def result(verdict):
     v = metrics.vector(verdict, project.image.base, row['_size'] if row else None)
     try:
         c = metrics.code_vector(verdict, project.image.base, row['_size'] if row else None)
-        v['cdist'], v['csem'] = c['cdist'], c['csem']
+        v['cdist'], v['csem'], v['jdist'] = c['cdist'], c['csem'], c['jdist']
     except Exception:  # noqa: BLE001  (bytes that do not decode: the whole-function numbers stand)
         pass
     v['problems'] = problems

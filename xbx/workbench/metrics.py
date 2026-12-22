@@ -13,7 +13,7 @@ first  retail offset of the first aligned difference; when the listings align
 vector() takes a Verdict or anything with its fields: ok, addr, ours (our
 function's bytes), mask (offsets of relocation bytes in ours), retail, first.
 """
-import difflib
+import difflib, re
 
 from .. import lockstep
 from . import asm
@@ -54,7 +54,8 @@ def vector(verdict, floor, size=None):
 
 def key(v):
     """Search order: a match first, then aligned distance, then semantic, then lockstep. The
-    code-only measures (cdist, csem: switch tables left out) come first when the vector has them."""
+    code-only measures (cdist, csem: switch tables left out) come first when the vector has them, and
+    between equal ones the distance without moved jumps (jdist) decides."""
     big = 10 ** 6
     dist, sem = v.get('dist', big), v.get('sem', big)
     cdist = v.get('cdist')
@@ -62,7 +63,7 @@ def key(v):
         cdist, csem = dist, sem
     else:
         csem = v.get('csem', sem)
-    return (0 if v.get('match') else 1, cdist, csem, dist, sem, v.get('lock', big))
+    return (0 if v.get('match') else 1, cdist, csem, v.get('jdist', cdist), dist, sem, v.get('lock', big))
 
 
 # ---------------------------------------------------------------- code only (workbench)
@@ -111,7 +112,7 @@ def code_vector(verdict, floor, size=None):
     of each side (retail's tables found from its own operands, ours from the addends of the
     table relocations). A match is 0, 0."""
     if verdict.ok:
-        return dict(cdist=0, csem=0, tables=0)
+        return dict(cdist=0, csem=0, jdist=0, tables=0)
     theirs = retail_bytes(verdict, size)
     t_end = _code_end(theirs, verdict.addr)
     data = asm.strip_pad(verdict.ours)
@@ -124,4 +125,26 @@ def code_vector(verdict, floor, size=None):
     dist = sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in ops if op != 'equal')
     a, c = asm.bag(x), asm.bag(y)
     sem = sum((a - c).values()) + sum((c - a).values())
-    return dict(cdist=dist, csem=sem, tables=int(t_end < len(theirs)))
+    return dict(cdist=dist, csem=sem, jdist=without_moved_jumps(x, y), tables=int(t_end < len(theirs)))
+
+
+JUMP = re.compile(r'(j\w+|loop\w*)\s+L([0-9a-f]+)$')
+
+
+def without_moved_jumps(x, y):
+    """dist, but a jump counts only when it goes elsewhere: not when its target is the same instruction, moved
+    because the code before it is longer or shorter. A few bytes too many near the start of a long function
+    otherwise make every jump over them a difference."""
+    def plain(ins):
+        return [JUMP.sub(r'\1', i.text) for i in ins]
+    ops = difflib.SequenceMatcher(None, plain(x), plain(y), autojunk=False).get_opcodes()
+    dist = sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in ops if op != 'equal')
+    pairs = [(x[i1 + k], y[j1 + k]) for op, i1, i2, j1, j2 in ops if op == 'equal' for k in range(i2 - i1)]
+    ours_at, retail_at = {a.off: b.off for a, b in pairs}, {b.off: a.off for a, b in pairs}
+    for a, b in pairs:
+        s, t = JUMP.search(a.text), JUMP.search(b.text)
+        if s and t:
+            to, went = int(s.group(2), 16), int(t.group(2), 16)
+            # a target inside a difference has no counterpart: it is counted there
+            dist += ours_at.get(to, went) != went or retail_at.get(went, to) != to
+    return dist
