@@ -18,7 +18,7 @@ as written if that changes its score, which it should not).
 Derived from the h2m workbench of the halo2-decompiled project (GPL-3.0-or-later).
 """
 import collections, difflib, itertools, os, random, re, time
-from . import classify, equiv, ledger, levers, metrics, mutators, scorer, steering
+from . import classify, equiv, ledger, levers, metrics, mutators, scorer, static_order, steering
 
 SEARCH_TOOL_TIMEOUT = 30  # seconds one compiler run may take during a search (XBX_TOOL_TIMEOUT overrides)
 CHECK_SECONDS = 5          # one equivalence check may take this long; a start that needs more is searched unchecked
@@ -119,7 +119,7 @@ class Search:
         folders = [os.path.dirname(os.path.abspath(path))] + scorer.unit_dirs(self.project) + list(self.project.includes)
         self.cx = mutators.Ctx(addr, self.text0, seed, folders)
         # what equiv may know of the unit's types: arrays (memset/memcpy extents) and declared types (sign tests)
-        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0), self.cx.refs)
+        self.facts = self.cx.facts(self.body0, levers.arrays_of(self.cx))
         known = mutators.ALL + (steering.STEERING if mutators.FAKEMATCH else []) + levers.LEVERS
         self.mutators = [m for m in known if not only or m.__name__ in only]
         self.out = os.path.join(self.project.workdir(addr), 'search')
@@ -133,6 +133,7 @@ class Search:
         self.errors = collections.Counter()
         self.refused = collections.Counter()      # candidates the equivalence check refused, per mutator
         self.per_round = 12                         # candidates compiled together (one cl.exe run)
+        self.proven = {hash(self.body0)}            # hashes of the bodies shown to do what the start does
         self.checked = True                         # whether the start can be read by equiv
         self.region = True                          # draw candidates in differing regions first
         self.compiles = 0
@@ -149,7 +150,7 @@ class Search:
         need = [n for n in mutators.HELPERS
                 if f'{n}_{self.addr:08x}(' in body and f'{n}_{self.addr:08x}(' not in self.text0]
         need += [n for n in mutators.DECLARATIONS if re.search(r'\b%s\s*\(' % n, body) and not mutators.declares(self.cx, n)]
-        return mutators.with_helpers(text, self.addr, need)
+        return static_order.applied(mutators.with_helpers(text, self.addr, need))
 
     def tags(self, st):
         """Words after a MATCH that keep it from being taken as it is: UNCHECKED when the body differs
@@ -157,7 +158,7 @@ class Search:
         the candidates back), CONFLICT when it declares an address otherwise than the tree, UNLISTED when it
         uses a steering form the fakematch rule does not name (steering.unlisted)."""
         out = []
-        if st.v.get('match') and not self.checked and st.body != self.body0:
+        if st.v.get('match') and not self.checked and hash(st.body) not in self.proven:
             out.append('UNCHECKED')
         if st.v.get('match') and self.conflicts and st is self.final:
             out.append('CONFLICT')
@@ -258,7 +259,7 @@ class Search:
         return out
 
     def admit(self, body, v, parent, note):
-        _, flags = mutators.policy(body, self.body0)
+        _, flags = mutators.policy(body, self.body0, self.facts.parameters)
         st = State(body, scorer.digest(self.full(body)), v, flags, (parent.path if parent else []) + ([note] if note else []), next(self.counter))
         self.compiled += st.hash not in self.pool
         self.pool.setdefault(st.hash, st)
@@ -342,7 +343,7 @@ class Search:
                 for body, note, _ in cands:
                     if body == st.body:
                         continue
-                    reason, _ = mutators.policy(body, self.body0)
+                    reason, _ = mutators.policy(body, self.body0, self.facts.parameters)
                     if reason:
                         continue
                     keep.append((body, note))
@@ -353,12 +354,26 @@ class Search:
                     st.pending[m.__name__] = keep
         return st.pending
 
-    def same(self, body):
-        """Whether equiv shows body to do what the start does, within CHECK_SECONDS and the search's time limit."""
+    def same(self, body, near=None):
+        """Whether equiv shows body to do what the start does, within CHECK_SECONDS and the search's time limit.
+        near: the body it was made from. When that one is proven and the statements changed do the same on
+        their own, nothing else of the function has to be read."""
         until = time.monotonic() + CHECK_SECONDS
         if self.deadline:
             until = min(until, time.monotonic() + self.deadline - time.time())
-        return equiv.equivalent(self.body0, body, facts=self.facts, until=until)[0] is True
+        if hash(near) in self.proven:
+            try:
+                if equiv.local_change(near, body, facts=self.facts, until=until):
+                    self.proven.add(hash(body))
+                    return True
+            except Exception:  # noqa: BLE001  (not read, or out of time)
+                pass
+        if not self.checked:
+            return False
+        if equiv.equivalent(self.body0, body, facts=self.facts, until=until)[0] is not True:
+            return False
+        self.proven.add(hash(body))
+        return True
 
     def draw(self, st):
         """A candidate of st not seen before, or None: st is then exhausted, unless the time
@@ -377,10 +392,9 @@ class Search:
             if h in self.seen:
                 continue
             self.seen.add(h)
-            if self.checked:
-                if not self.same(body):
-                    self.refused[name] += 1
-                    continue
+            if not self.same(body, st.body) and self.checked:
+                self.refused[name] += 1
+                continue
             return body, name, note
         if self.late() or st.unmade:
             return None
@@ -429,11 +443,11 @@ class Search:
                 for _, i1, i2, j1, j2 in sorted(sel, key=lambda o: -o[3]):
                     b = b[:j1] + a[i1:i2] + b[j2:]
                 body = '\n'.join(b)
-                if mutators.policy(body, self.body0)[0]:
+                if mutators.policy(body, self.body0, self.facts.parameters)[0]:
                     continue
                 if not same_lines(body, self.body0, best.body):
                     continue        # half of a move: a statement lost or doubled
-                if self.checked and not self.same(body):
+                if not self.same(body, best.body) and self.checked:
                     continue
                 self.seen.add(scorer.digest(self.full(body)))
                 what = ', '.join(f'{i1}-{i2}' for _, i1, i2, _, _ in sel)
@@ -480,10 +494,10 @@ class Search:
         for form in steering.unlisted(best.body, self.body0):
             self.log(f'   UNLISTED: {form} is not on the owner\'s fakematch list by name: report this match to the '
                      'coordinator before opening a PR')
-        if not self.checked and best.body != self.body0:
+        if not self.checked and hash(best.body) not in self.proven:
             same, why = equiv.equivalent(self.body0, best.body, facts=self.facts, until=time.monotonic() + FINAL_SECONDS)
             if same is True:            # the start was only too slow to check every candidate against
-                self.checked = True
+                self.proven.add(hash(best.body))
                 return
             if same is False:
                 self.log(f'   not equivalent to the start: {why}')
@@ -503,6 +517,7 @@ class Search:
             [(_, text2, v2)] = self.score([(norm, None, 'start', 'start, braces on their own lines')])
             if 'error' not in v2 and all(v2[k] == v[k] for k in NUMBERS):
                 self.body0, text, v = norm, text2, v2
+                self.proven = {hash(norm)}
             else:
                 self.log('   the start scores differently with its braces on their own lines; searching it as written')
         return self.admit(self.body0, v, None, '')
@@ -534,7 +549,7 @@ class Search:
             body = mutators.allman(text[s1:e1]) if self.body0 == mutators.allman(self.body0) else text[s1:e1]
             if text[:s1] + text[e1:] != outside or body == self.body0:
                 continue
-            if mutators.policy(body, self.body0)[0]:
+            if mutators.policy(body, self.body0, self.facts.parameters)[0]:
                 self.log(f'   other start {name}: refused by the text rules')
                 continue
             if self.checked and not self.same(body):
