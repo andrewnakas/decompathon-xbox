@@ -13,7 +13,9 @@ with the callee's own callees behind it, and measures what that changes.
 Every unit declares its own types, so a callee's whole text goes into a
 namespace of its own and a forwarder with the caller's declaration calls it.
 That makes the composed text a probe and never a unit: write a hit by hand,
-with one set of types, and prove it with `xbx match --strict`. A callee marked
+with one set of types, and prove it with `xbx match --strict`. A constructor or
+destructor (a callee both units give the address by a sym line) is also tried
+as a unit would have it, its definition behind the caller's own classes. A callee marked
 `n` has no matched unit yet: it has to match before it may ride along.
 """
 import argparse, multiprocessing, os, re, sys
@@ -134,10 +136,116 @@ def kind(p):
     return 'obj', p
 
 
+def special(text, addr):
+    """(whether it is a destructor, class) of the constructor or destructor a unit's sym line puts at addr, or None."""
+    m = re.search(r'/\*\s*sym:\s*\?\?([01])(\w+)@@\S*\s*=\s*0x0*%x\s*\*/' % addr, text, re.I)
+    return (m.group(1) == '1', m.group(2)) if m else None
+
+
+def member(text, cls, destructor):
+    """The declarations and definitions of a class's constructors, or of its destructor."""
+    if destructor:
+        return [d for d in declarations(text, '~' + cls) if d['cls'] == cls]
+    return [d for d in declarations(text, cls) if d['cls'] == cls and not blank(text)[:d['name']].rstrip().endswith('~')]
+
+
+def member_pair(caller, addr, callee):
+    """(destructor, the caller's class, its declaration, the callee's class, its definition) of the constructor
+    or destructor at addr in the two units."""
+    a, b = special(caller, addr), special(callee, addr)
+    if not a or not b or a[0] != b[0]:
+        raise No('caller does not declare it')
+    ds, fs = member(caller, a[1], a[0]), [d for d in member(callee, b[1], b[0]) if d['body']]
+    if any(d['body'] for d in ds):
+        raise No('already a rider')
+    if not fs:
+        raise No('no definition')
+    ds = [d for d in ds if len(d['params']) == len(fs[-1]['params'])]
+    if not ds:
+        raise No('parameter counts differ')
+    return a[0], a[1], ds[0], b[1], fs[-1]
+
+
+def bases(text, cls):
+    """The names of the classes a class derives from."""
+    m = re.search(r'\b(?:struct|class)\s+%s\s*:([^{;]*)\{' % re.escape(cls), blank(text))
+    return [re.sub(r'\b(?:public|private|protected|virtual)\b', '', x).strip() for x in m.group(1).split(',')] if m else []
+
+
+def pasted(caller, addr, callee):
+    """`caller` with the constructor or destructor at addr defined as `callee` defines it, in the caller's own types:
+    the form a unit would have, when both declare the class alike."""
+    destructor, cls, _, theirs, fd = member_pair(caller, addr, callee)
+    text = callee[fd['start']:fd['body'] + 1]
+    names = [(theirs, cls)] + list(zip(bases(callee, theirs), bases(caller, cls)))
+    for old, new in names:
+        text = re.sub(WORD % re.escape(old), new, text)
+    have = set(re.findall(r'/\*\s*sym:\s*(\S+)', caller))
+    syms = [m.group(0) for m in re.finditer(r'/\*\s*sym:\s*(\S+)\s*=\s*0x([0-9a-fA-F]+)\s*\*/', callee)
+            if m.group(1) not in have and int(m.group(2), 16) != addr]
+    return ''.join(x + '\n' for x in syms) + caller.rstrip('\n') + '\n\n' + text + '\n'
+
+
+PLACEMENT = 'inline void *operator new(unsigned int, void *place) { return place; }'
+
+
+def member_rider(caller, addr, callee, ns):
+    """rider() for a constructor or destructor. The forwarder is the caller's own special member, so it also
+    runs the caller's base constructors (with zeros) or destructors: a probe, as rider's is."""
+    destructor, cls, cd, theirs, fd = member_pair(caller, addr, callee)
+    text = callee[:fd['start']] + '__forceinline ' + callee[fd['start']:]
+    text = re.sub(r'/\* (?:fuzzy|sym|const|cflags|flags):.*?\*/', '', text)
+    glob = [PLACEMENT]
+    text = hoisted(text, glob)
+    fn, cn = nested(callee, theirs), nested(caller, cls)
+    outer, inner, given = ['void *self'], [], ['(void *)this']
+    for i, (c, f) in enumerate(zip(cd['params'], fd['params'])):
+        (ck, _), (fk, ft) = kind(c), kind(f)
+        ft = qualify(ft, theirs, fn)
+        if fk == 'val':
+            outer.append(f'{ft} a{i}')
+            inner.append(f'a{i}')
+            given.append(f'({ft})a{i}' if ck in ('ptr', 'val') else f'*({ft} *)&a{i}')
+        else:
+            outer.append(f'const void *a{i}')
+            inner.append(f'({ft})a{i}' if fk == 'ptr' else f'*({ft} *)a{i}')
+            given.append(f'(const void *)a{i}' if ck == 'ptr' else f'(const void *)&a{i}' if ck == 'ref' or fk == 'obj'
+                         else f'*(const void **)&a{i}')
+    name = f'member_{addr:08X}__a'
+    does = f'(({theirs} *)self)->{theirs}::~{theirs}();' if destructor else f"::new (self) {theirs}({', '.join(inner)});"
+    params, first = [], []
+    for i, p in enumerate(cd['params']):
+        k, t = kind(p)
+        t = qualify(t, cls, cn)
+        params.append(f'{t} &a{i}' if k == 'ref' else f'{t} a{i}')
+    for b in bases(caller, cls) if not destructor else ():
+        ctors = member(caller, b, False)
+        if ctors and all(d['params'] for d in ctors):
+            zeros = [(k, t) for k, t in map(kind, ctors[0]['params'])]
+            first.append(f"{b}({', '.join(f'({t})0' if k in ('ptr', 'val') else f'*({t} *)0' for k, t in zeros)})")
+    head = f"{cls}::{'~' if destructor else ''}{cls}({', '.join(params)})" + (' : ' + ', '.join(first) if first else '')
+    return '\n'.join(glob) + (f"\nnamespace {ns} {{\n{text}\n__forceinline void {name}({', '.join(outer)}) {{ {does} }}\n}}\n"
+                              f"{head} {{ {ns}::{name}({', '.join(given)}); }}\n")
+
+
+def hoisted(text, glob):
+    """text without its file-scope operator new and delete declarations and #includes, which go to glob."""
+    def hoist(m):
+        glob.append(m.group(0).strip())
+        return ''
+    if PLACEMENT in text:                       # a constructor behind this one
+        text = text.replace(PLACEMENT, '')
+        glob.append(PLACEMENT)
+    # Only file-scope declarations (`void *__cdecl operator new(unsigned int size);`, `... throw();`) move up;
+    # calls such as `p = (T *)operator new(n);` or `operator delete(p);` stay in the body.
+    text = re.sub(r'^(?:extern\s+)?void\b[^\n;{}=()]*\boperator\s+(?:new|delete)\s*(?:\[\])?\s*\([^;{}]*\)[^\n;{}=]*;', hoist, text, flags=re.M)
+    return re.sub(r'^\s*#\s*include[^\n]*', hoist, text, flags=re.M)
+
+
 def rider(caller, name, callee, ns):
     ds = declarations(caller, name)
     if not ds:
-        raise No('caller does not declare it')
+        return member_rider(caller, int(name[5:], 16), callee, ns)
     if any(d['body'] for d in ds):
         raise No('already a rider')
     cd = ds[0]
@@ -161,14 +269,7 @@ def rider(caller, name, callee, ns):
     text = callee[:fd['start']] + '__forceinline ' + re.sub(r'\bstatic\b', '', callee[fd['start']:fd['name']]) + callee[fd['name']:]
     text = re.sub(r'/\* (?:fuzzy|sym|const|cflags|flags):.*?\*/', '', text)
     glob = []
-
-    def hoist(m):
-        glob.append(m.group(0).strip())
-        return ''
-    # Only file-scope declarations (`void *__cdecl operator new(unsigned int size);`, `... throw();`) move up;
-    # calls such as `p = (T *)operator new(n);` or `operator delete(p);` stay in the body.
-    text = re.sub(r'^(?:extern\s+)?void\b[^\n;{}=()]*\boperator\s+(?:new|delete)\s*(?:\[\])?\s*\([^;{}]*\)[^\n;{}=]*;', hoist, text, flags=re.M)
-    text = re.sub(r'^\s*#\s*include[^\n]*', hoist, text, flags=re.M)
+    text = hoisted(text, glob)
     text = re.sub(WORD % name, inner, text)
     fn = nested(callee, fd['cls'])
     cn = nested(caller, cd['cls'])
@@ -268,6 +369,8 @@ def compose(caller, callees):
     """`caller`'s unit text with the body of each of `callees`, [(name, unit text)], in view."""
     body = re.sub(r'^/\* fuzzy: [0-9.]+ \*/\n', '', caller, flags=re.M)
     adds = ''.join(rider(body, n, s, f'r{i}') for i, (n, s) in enumerate(callees))
+    if PLACEMENT in adds:
+        adds = PLACEMENT + '\n' + adds.replace(PLACEMENT + '\n', '')
     return body.rstrip('\n') + '\n\n' + adds
 
 
@@ -348,6 +451,8 @@ def probe(addr):
         except No as e:
             out.append((addr, what, None, f'skipped: {e}'))
             continue
+        if not declarations(text, name_of(c)):       # a constructor or destructor: in the caller's own types too
+            add(pasted(text, c, body), what + ' in the caller\'s types')
         if add(variant, what):
             good.append((c, what, body))
     if len(good) > 1:

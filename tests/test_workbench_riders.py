@@ -165,3 +165,80 @@ def test_compose_returns_a_class_without_a_default_constructor():
     text = riders.compose(NESTED_CALLER, [('func_00003000', NESTED_CALLEE)])
     fwd = [l for l in text.splitlines() if 'List::func_00003000(' in l and '{' in l and 'r0::' in l][0]
     assert 'iterator out;' not in fwd and 'char raw[sizeof(' in fwd
+
+
+MAKER = '''/* fuzzy: 90.0 */
+/* sym: ??0Shot@@QAE@PAUNode@@HPBUVector3@@@Z = 0x00005000 */
+/* sym: ??1Shot@@UAE@XZ = 0x00006000 */
+/* sym: ??0Node@@QAE@PAU0@H@Z = 0x00007000 */
+struct Vector3 { float x; float y; float z; };
+struct Node { Node(Node *owner, int id); virtual ~Node(); };
+struct Shot : Node {
+    Shot(Node *owner, int id, const Vector3 *at);
+    virtual ~Shot();
+    Vector3 at;
+};
+Shot *func_00001000(Node *owner, Vector3 *at) { return new Shot(owner, 1, at); }
+'''
+
+SHOT = '''/* sym: ??0Object_5000@@QAE@PAUBase@@HPAUVector3@@@Z = 0x00005000 */
+/* sym: ??0Base@@QAE@PAU0@H@Z = 0x00007000 */
+/* sym: ??_7Object_5000@@6B@ = 0x00020000 */
+struct Vector3 { float x; float y; float z; };
+struct Base { Base(Base *owner, int id); virtual ~Base(); };
+struct Object_5000 : Base {
+    Object_5000(Base *owner, int id, Vector3 *at);
+    virtual ~Object_5000();
+    Vector3 at;
+};
+
+Object_5000::Object_5000(Base *owner, int id, Vector3 *where) : Base(owner, id)
+{
+    at = *where;   // }
+}
+'''
+
+
+def test_the_constructor_a_sym_line_names():
+    assert riders.special(MAKER, 0x5000) == (False, 'Shot')
+    assert riders.special(MAKER, 0x6000) == (True, 'Shot')
+    assert riders.special(MAKER, 0x8000) is None
+    assert [len(d['params']) for d in riders.member(MAKER, 'Shot', False)] == [3]
+    assert len(riders.member(MAKER, 'Shot', True)) == 1
+
+
+def test_a_constructor_rides_in_a_namespace_of_its_own():
+    out = riders.compose(MAKER, [('func_00005000', SHOT)])
+    assert 'namespace r0 {' in out and '__forceinline Object_5000::Object_5000(Base *owner' in out
+    assert re.search(r'^Shot::Shot\(.*\) : Node\(\(Node \*\)0, \(int\)0\) \{ r0::member_00005000__a\(', out, flags=re.M)
+    assert out.count('sym:') == 3                            # the caller's only
+
+
+def test_a_constructor_in_the_callers_types():
+    out = riders.pasted(MAKER, 0x5000, SHOT)
+    assert 'Shot::Shot(Node *owner, int id, Vector3 *where) : Node(owner, id)' in out
+    assert out.endswith('// }\n}\n')
+    assert '??_7Object_5000' in out and out.count('??0Node') == 1
+    with pytest.raises(riders.No, match='already'):
+        riders.pasted(out, 0x5000, SHOT)
+
+
+def test_a_member_the_caller_does_not_name_is_skipped():
+    with pytest.raises(riders.No, match='does not declare'):
+        riders.compose(MAKER, [('func_00007700', SHOT)])
+    with pytest.raises(riders.No, match='no definition'):    # its destructor is only declared
+        riders.compose(MAKER, [('func_00006000', '/* sym: ??1Object_5000@@UAE@XZ = 0x00006000 */\n' + SHOT)])
+    with pytest.raises(riders.No, match='parameter counts'):
+        riders.compose(MAKER.replace('int id, const Vector3 *at', 'const Vector3 *at'), [('func_00005000', SHOT)])
+
+
+def test_placement_new_is_defined_once():
+    one = riders.compose(MAKER, [('func_00005000', SHOT)])
+    text = MAKER.replace('Shot *func', '/* sym: ??0Shot@@QAE@H@Z = 0x00005500 */\nShot *func').replace(
+        'virtual ~Shot', 'Shot(int id);\n    virtual ~Shot')
+    other = SHOT.replace('0x00005000', '0x00005500')
+    assert one.count(riders.PLACEMENT) == 1
+    behind = riders.compose(MAKER, [('func_00005000', one.replace('0x00005000', '0x00005100') + SHOT)])
+    assert behind.count(riders.PLACEMENT) == 1 and behind.index(riders.PLACEMENT) < behind.index('namespace r0')
+    two = riders.compose(text, [('func_00005000', SHOT), ('func_00005000', other.replace('0x00005500', '0x00005000'))])
+    assert two.count(riders.PLACEMENT) == 1

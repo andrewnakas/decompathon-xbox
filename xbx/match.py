@@ -18,7 +18,8 @@ the symbol our object names there.
 
   - file-static data (`static`, not global) is placed the same way and compared
     there, uninitialised data with zeros; a rider (a same-file callee's body
-    named func_XXXXXXXX, whose own unit is matched) is compared at its address.
+    named func_XXXXXXXX, or a constructor or destructor whose /* sym: */ line
+    gives its address, whose own unit is matched) is compared at its address.
 
 So a wrong constant, string, table entry or call target is a difference, and
 everything the object would put in the image is either verified or refused.
@@ -76,6 +77,7 @@ class Verdict:
     placement: dict = field(default_factory=dict, repr=False)   # block key -> retail address
     via: dict = field(default_factory=dict, repr=False)         # block key -> name of the block that placed it
     discarded: set = field(default_factory=set, repr=False)     # compiler-made COMDATs retail took from elsewhere
+    stubs: list = field(default_factory=list, repr=False)       # (name, rows) of the exception-handling stubs placed
     riders: list = field(default_factory=list)     # addresses of callee bodies placed and proven, not credited
 
     @property
@@ -190,6 +192,7 @@ class Matcher:
         while work:
             block = work.pop()
             self._verify(obj, unit, v, block, placed[block.key], placed, work, block is primary)
+        self._strangers(unit, v)                  # now that every rider is known
 
         # the function's own extent: the table's row, then at most padding
         size = row['_size']
@@ -313,14 +316,14 @@ class Matcher:
                     if wrong:
                         v.problems.append(f'{name}: exception-handling code would sit on the function at '
                                           f'{wrong[0]["_addr"]:#x}')
-                    # identical stubs of different functions are folded into one: a row lists every parent
-                    mine = {unit.addr, *v.riders}
-                    strangers = [r for r in rows if r.get('parent')
-                                 and not mine & {int(a, 16) for a in r['parent'].split()}]
-                    if strangers:
-                        v.problems.append(f'{name}: exception-handling stub {strangers[0]["_addr"]:#x} belongs to '
-                                          f'the function at {strangers[0]["parent"]}')
-                if not eh and not generated:
+                    v.stubs.append((name, rows))
+                member = self._member_rider(block, addr, rows, unit)
+                if member:
+                    v.used_syms.add(member)
+                    v.riders.append(addr)
+                    v.notes.append(f'{name}: rides along at {addr:#x} (the body of a constructor or destructor; '
+                                   'credited to its own unit)')
+                elif not eh and not generated:
                     if not self._rider(block, addr, rows, v):
                         return
                     v.riders.append(addr)          # proven at its address, credited to the callee's own unit
@@ -390,13 +393,38 @@ class Matcher:
         if len(rows) != 1 or rows[0]['_addr'] != addr:
             v.problems.append(f'{name}: a rider must be exactly the function-table row at {addr:#x}')
             return False
-        matched = getattr(self.project, 'matched_dir', None)
-        if self.strict and not (matched and os.path.isfile(os.path.join(matched, f'func_{addr:08X}.cpp'))):
+        if self.strict and not self._has_matched_unit(addr):
             v.problems.append(f'{name}: a rider\'s function needs its own matched unit (func_{addr:08X}.cpp in '
                               'the matched tier) first')
             return False
         v.notes.append(f'{name}: rides along at {addr:#x} (the callee\'s body; credited to its own unit)')
         return True
+
+    def _member_rider(self, block, addr, rows, unit):
+        """The name of a constructor or destructor whose body rides along like a func_XXXXXXXX callee's, else
+        None: one the unit defines out of line (a COMDAT the linker may not pick from another object, so not
+        an inline or implicit copy), whose /* sym: */ line gives the address of the one row it is placed on, and
+        whose own unit is in the matched tier. None changes nothing: the block is then compared as code the
+        compiler made (_generated), and what the line or its stubs lack is reported there."""
+        if block.section.comdat != SELECT_NODUPLICATES or len(rows) != 1 or rows[0]['_addr'] != addr \
+                or rows[0].get('kind', 'func') != 'func' or not self._has_matched_unit(addr):
+            return None
+        return next((s.name for s in block.symbols
+                     if s.name.startswith(('??0', '??1')) and unit.syms.get(s.name) == addr), None)
+
+    def _has_matched_unit(self, addr):
+        matched = getattr(self.project, 'matched_dir', None)
+        return bool(matched) and os.path.isfile(os.path.join(matched, f'func_{addr:08X}.cpp'))
+
+    def _strangers(self, unit, v):
+        """Every exception-handling stub placed must belong to the unit's function or to a rider. Identical
+        stubs of different functions are folded into one: a row lists every parent."""
+        mine = {unit.addr, *v.riders}
+        for name, rows in v.stubs:
+            strangers = [r for r in rows if r.get('parent') and not mine & {int(a, 16) for a in r['parent'].split()}]
+            if strangers:
+                v.problems.append(f'{name}: exception-handling stub {strangers[0]["_addr"]:#x} belongs to '
+                                  f'the function at {strangers[0]["parent"]}')
 
     @staticmethod
     def _generated(block, v):
