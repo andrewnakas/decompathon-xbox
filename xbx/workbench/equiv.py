@@ -294,10 +294,6 @@ class Parser:
                 self.take(']')
                 arr = True
             return ('delete', arr, self.unary())
-        if x == '(' and self.peek(1) == '(':
-            as_ = self.function_cast()
-            if as_:
-                return self.postfix(as_)
         if x == '(':
             j = self.is_type_at(self.k + 1)
             if j is not None:
@@ -317,17 +313,6 @@ class Parser:
             self.take(')')
             return self.postfix(('cast', typ, a))
         return self.postfix(self.primary())
-
-    def function_cast(self):
-        """('as', name, (result, convention, parameter types)) of `((R (conv *)(T, ...))name)` before its
-        arguments, or None."""
-        m = re.match(r'\( \( ((?:\w+ |:: |\* )+)\( (?:(__\w+) )?\* \) \( ([^()]*?) ?\) \) ([A-Za-z_]\w*) \) \(',
-                     ' '.join(self.t[self.k:self.k + 80]))
-        if not m:
-            return None
-        self.k += len(m.group(0).split()) - 1
-        params = () if m.group(3) in ('', 'void') else tuple(plain_type(p) for p in m.group(3).split(','))
-        return ('as', m.group(4), (plain_type(m.group(1)), m.group(2) or '', params))
 
     def primary(self):
         x = self.take()
@@ -653,14 +638,12 @@ class Facts:
     """What the equivalence check may know beyond the body, for the forms whose meaning depends on
     types: arrays (name -> (element type, dims), dims[k] None when not a literal; from array_table)
     etype(text) -> the declared type of an expression, or None, and refs(name) -> the positions of the
-    parameters a function takes by reference and may write (ref_params), prototype(name) -> the types a
-    free function is declared with (prototype). Compared by identity."""
+    parameters a function takes by reference and may write (ref_params). Compared by identity."""
 
-    def __init__(self, arrays=None, etype=None, refs=None, prototype=None):
+    def __init__(self, arrays=None, etype=None, refs=None):
         self.arrays = dict(arrays or {})
         self._etype = etype
         self.refs = refs or (lambda name: ())
-        self.prototype = prototype or (lambda name: None)
         self._types = {}
 
     def etype(self, tree):
@@ -744,38 +727,6 @@ def ref_params(text, name):
             if re.match(r'(?!.*\bconst\b)[\w\s:\*]+&\s*\w*\s*(?:=.*)?$', part.strip()):
                 out.add(n)
     return frozenset(out)
-
-
-def prototype(text, name):
-    """(result, calling convention or '', (type of each parameter)) of a free function as the text declares it,
-    or None: not declared, a member, or declared in ways that differ or that this does not read."""
-    found = set()
-    text = strip_comments(text)
-    depth, level = 0, []
-    for ch in text:
-        depth -= ch == '}'
-        level.append(depth)
-        depth += ch == '{'
-    for m in re.finditer(r'(?:^|[;{}])\s*(?:extern\s+(?:"C"\s*)?|static\s+)?((?:const\s+)?\w+(?:\s+\w+)*?(?:\s*\*)*)\s*'
-                         r'(?<![\w])(__\w+\s+)?%s\s*\(([^();{}]*)\)\s*(?=[;{])' % re.escape(name), text):
-        words = m.group(1).split()
-        if words[0] in STMT_WORDS:
-            continue                    # a call
-        if level[m.start(3)]:
-            return None
-        convention = m.group(2)
-        for w in words:
-            if w.startswith('__') and w != '__int64':
-                convention = w
-        params = []
-        for part in [] if m.group(3).strip() in ('', 'void') else m.group(3).split(','):
-            g = re.fullmatch(r'\s*((?:const\s+)?(?:struct\s+|class\s+|unsigned\s+|signed\s+)?\w+(?:\s+const)?(?:\s*[*&](?:\s*const\b)?)*)'
-                             r'(?:(?:\s+|(?<=[*&])\s*)[A-Za-z_]\w*)?\s*', part)
-            if not g:
-                return None
-            params.append(' '.join(g.group(1).split()))
-        found.add((' '.join(w for w in words if w != convention), (convention or '').strip(), tuple(params)))
-    return found.pop() if len(found) == 1 else None
 
 
 def _dim(text):
@@ -1484,10 +1435,6 @@ class Runner:
                 return self.values(('idx', e[2][0], e[2][1]), s)
             if len(e[2]) == 1:
                 return self.values(e[2][0], s)
-        if k == 'call' and e[1][0] == 'as':
-            return self.values(('call', ('id', e[1][1]), self.passed(e)), s)
-        if k == 'bits':
-            return [(s2, reinterpret(e[1], e[2], v)) for s2, v in self.values(e[3], s)]
         if k == 'call':
             out = []
             for s1, f in self._callee(e[1], s):
@@ -1559,26 +1506,6 @@ class Runner:
                 out += self.values(e[2], s1)
             return out
         raise Unsupported(f'expression {k}')
-
-    def passed(self, e):
-        """The arguments of `((R (*)(T, ...))f)(a, ...)` as f's own declaration reads them. The call is the
-        same one only when the cast differs from the declaration in 4-byte parameters, each given a value of
-        the very type the cast names: the slot then holds that value's bits."""
-        _, name, (result, convention, params) = e[1]
-        own = self.facts.prototype(name) if self.facts else None
-        if not own or name in self.locals or (plain_type(own[0]), own[1]) != (result, convention) \
-                or not len(own[2]) == len(params) == len(e[2]):
-            raise Unsupported(f'{name} called as another type')
-        out = []
-        for a, to, t in zip(e[2], params, map(plain_type, own[2])):
-            if to != t:
-                seen = self.view(a)
-                given = seen[1][0] if seen and seen[1] else self.type_of(seen[0] if seen else a)
-                if '&' in to + t or not _four(to) or not _four(t) or given is None or _kind(given) != _kind(to):
-                    raise Unsupported(f'{name} called as another type')
-                a = ('bits', _kind(t), _kind(to), a)
-            out.append(a)
-        return tuple(out)
 
     def by_reference(self, e):
         """position -> `&place` for the arguments of a call that a parameter takes by reference."""

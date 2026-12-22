@@ -238,9 +238,12 @@ therefore in that brace style: carry the change into the unit by hand.
     its place (`T x_slot = *(T volatile *)&x;`).
   - `plain_read`: one read of a volatile local that goes round its volatile
     (`*(T *)&x`), alone or together with making the local volatile.
-  - `float_bits`: a float copied or passed as its bit pattern. A function is
-    called by the type that takes an int there (`((void (*)(int))f)(*(int
-    *)&x)`), so its declaration stays as it is.
+  - `float_bits`: a float copied as its bit pattern (`*(int *)&a = *(int
+    *)&b;`). The owner's fakematch list does not name this form, so a match
+    with it is tagged `MATCH UNLISTED` and the log says to report it before a
+    PR.
+  - A function called through a cast to another type is refused in every mode:
+    it is an untruthful declaration of the callee, written at the call.
   - `alias_temp`: a value read through a second local, in one statement or to
     the end of the block.
 - Each candidate must pass two checks before it is compiled. `legal.py`

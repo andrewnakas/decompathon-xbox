@@ -87,7 +87,6 @@ class Ctx:
         self.rng = random.Random(seed)
         self._types = {}
         self._refs = {}
-        self._prototypes = {}
 
     def types(self, body):
         if body not in self._types:
@@ -104,12 +103,6 @@ class Ctx:
         if name not in self._refs:
             self._refs[name] = equiv.ref_params(self.context.text, name)
         return self._refs[name]
-
-    def prototype(self, name):
-        """equiv.prototype of a function the unit or its headers declare."""
-        if name not in self._prototypes:
-            self._prototypes[name] = equiv.prototype(self.context.text, name)
-        return self._prototypes[name]
 
     def etype(self, expr, body):
         try:

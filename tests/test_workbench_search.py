@@ -125,6 +125,16 @@ def test_search_reaches_a_match_two_rewrites_away_and_writes_it(bench):
     assert bench.compiler.timeout == search.SEARCH_TOOL_TIMEOUT   # a wedged compile may not eat the time limit
 
 
+def test_a_match_with_a_form_the_rule_does_not_name_is_unlisted(bench, monkeypatch):
+    monkeypatch.setattr(search.steering, 'unlisted', lambda body, start: ['a float copied through its bits'] if body != start else [])
+    lines = []
+    s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'}, log=lines.append)
+    assert s.run().v['match'] == 1
+    assert any('-> best MATCH UNLISTED in' in l for l in lines)
+    assert any(l.strip().startswith('UNLISTED: a float copied through its bits') and 'report this match' in l for l in lines)
+    assert cli.search_result('\n'.join(lines))['best'] == 'MATCH UNLISTED'
+
+
 def test_a_match_the_equivalence_check_could_not_read_is_unchecked(bench, monkeypatch):
     real = search.equiv.summary
     def summary(body, types=(), facts=None, until=None):

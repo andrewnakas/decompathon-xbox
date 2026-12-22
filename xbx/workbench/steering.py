@@ -341,8 +341,7 @@ PLACE = re.compile(r'[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*|\s*\[[^\[\]]*\])
 
 
 def float_bits(body, cx):
-    """A float moved as its bit pattern, through integer registers: `*(int *)&a = *(int *)&b;`, or as an
-    argument, the function called by the type that takes an int there: `((void (*)(int))f)(*(int *)&x)`."""
+    """A float copied as its bit pattern, through integer registers: `*(int *)&a = *(int *)&b;`."""
     lines, out = body.split('\n'), []
     own = {g.group(1) for g in (ARRAY.match(code(l)) for l in lines) if g}
 
@@ -366,23 +365,17 @@ def float_bits(body, cx):
             new = [f'{g.group(1)}*(int *)&{g.group(2)} = *(int *)&{g.group(3)};']
         if new:
             out.append(('\n'.join(lines[:i] + new + lines[i + 1:]), f'float copied as its bits at line {i}'))
-        for open_, close in permute._call_spans(l):
-            f = re.search(r'(?<![\w.])(?<!->)(?<!::)([A-Za-z_]\w*)\s*$', c[:open_])
-            made = cx.prototype(f.group(1)) if f else None
-            spans = permute._arg_spans(l, open_ + 1, close)
-            if not made or len(made[2]) != len(spans):
-                continue
-            result, convention, params = made
-            for k, (a, b) in enumerate(spans):
-                if params[k] != 'float' or not is_float(l[a:b].strip()):
-                    continue
-                types = ', '.join(params[:k] + ('int',) + params[k + 1:])
-                kept = l[a:b][:len(l[a:b]) - len(l[a:b].lstrip())]
-                called = f'(({result} ({convention + " " if convention else ""}*)({types})){f.group(1)})'
-                new = l[:f.start(1)] + called + l[f.end(1):a] + f'{kept}*(int *)&{l[a:b].strip()}' + l[b:]
-                out.append(('\n'.join(lines[:i] + [new] + lines[i + 1:]),
-                            f'{l[a:b].strip()} passed to {f.group(1)} as its bits at line {i}'))
     return _some(out, cx)
+
+
+BITS_COPY = re.compile(r'\*\s*\(int \*\)\s*&[^;=]*=\s*\*\s*\(int \*\)\s*&')
+
+
+def unlisted(body, start):
+    """The forms a body has more of than the start that the project's fakematch rule does not list by name:
+    a match with one is to be reported before it goes in a PR."""
+    n = len(BITS_COPY.findall(code(body))) - len(BITS_COPY.findall(code(start)))
+    return ['a float copied through its bits'] if n > 0 else []
 
 
 STEERING = [alias_temp, volatile_local, one_pass_loop, volatile_read, volatile_pair, slot_copy, plain_read, float_bits]

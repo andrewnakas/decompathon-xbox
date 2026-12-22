@@ -119,7 +119,7 @@ class Search:
         folders = [os.path.dirname(os.path.abspath(path))] + scorer.unit_dirs(self.project) + list(self.project.includes)
         self.cx = mutators.Ctx(addr, self.text0, seed, folders)
         # what equiv may know of the unit's types: arrays (memset/memcpy extents) and declared types (sign tests)
-        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0), self.cx.refs, self.cx.prototype)
+        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0), self.cx.refs)
         known = mutators.ALL + (steering.STEERING if mutators.FAKEMATCH else []) + levers.LEVERS
         self.mutators = [m for m in known if not only or m.__name__ in only]
         self.out = os.path.join(self.project.workdir(addr), 'search')
@@ -154,12 +154,15 @@ class Search:
     def tags(self, st):
         """Words after a MATCH that keep it from being taken as it is: UNCHECKED when the body differs
         from the start's and the equivalence check could not read the start (only the text rules held
-        the candidates back), CONFLICT when it declares an address otherwise than the tree."""
+        the candidates back), CONFLICT when it declares an address otherwise than the tree, UNLISTED when it
+        uses a steering form the fakematch rule does not name (steering.unlisted)."""
         out = []
         if st.v.get('match') and not self.checked and st.body != self.body0:
             out.append('UNCHECKED')
         if st.v.get('match') and self.conflicts and st is self.final:
             out.append('CONFLICT')
+        if st.v.get('match') and steering.unlisted(st.body, self.body0):
+            out.append('UNLISTED')
         return ''.join(' ' + t for t in out)
 
     def show(self, st):
@@ -474,6 +477,9 @@ class Search:
             self.log(f'   the declaration check failed ({type(e).__name__} {str(e)[:120]}): run xbx match --strict')
         for c in self.conflicts:
             self.log('   CONFLICT: ' + c)
+        for form in steering.unlisted(best.body, self.body0):
+            self.log(f'   UNLISTED: {form} is not on the owner\'s fakematch list by name: report this match to the '
+                     'coordinator before opening a PR')
         if not self.checked and best.body != self.body0:
             same, why = equiv.equivalent(self.body0, best.body, facts=self.facts, until=time.monotonic() + FINAL_SECONDS)
             if same is True:            # the start was only too slow to check every candidate against

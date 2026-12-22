@@ -67,7 +67,7 @@ def context(text=UNIT):
 
 def facts(text=UNIT):
     cx, body = context(text), mutators.body_of(text, ADDR)
-    return equiv.Facts({}, lambda t: cx.etype(t, body), cx.refs, cx.prototype)
+    return equiv.Facts({}, lambda t: cx.etype(t, body), cx.refs)
 
 
 def same(a, b):
@@ -293,31 +293,31 @@ def test_a_float_moved_as_its_bits():
     out = made(steering.float_bits)
     assert any('    float weight;\n    *(int *)&weight = *(int *)&item->weight;' in b for b in out.values())
     assert any('*(int *)&item->next->weight = *(int *)&weight;' in b for b in out.values())
-    assert any('((void (__stdcall *)(Item *, int, int))func_0001AAC0)(item, *(int *)&scale, kind);' in b for b in out.values())
-    assert any('((float (*)(int))func_0001AAD0)(*(int *)&weight)' in b for b in out.values())
 
 
-def test_equiv_reads_a_function_called_as_another_type_only_when_the_slots_agree():
+def test_a_float_is_not_passed_as_its_bits():
+    assert not any(')func_' in b for b in made(steering.float_bits).values())
+
+
+def test_a_call_through_a_function_cast_is_refused():
     start = mutators.body_of(FLOATS, ADDR)
     call = 'func_0001AAC0(item, scale, kind);'
-
-    def against(new):
-        assert call in start
-        return equiv.equivalent(start, start.replace(call, new), facts=facts(FLOATS))[0]
-    good = '((void (__stdcall *)(Item *, int, int))func_0001AAC0)(item, *(int *)&scale, kind);'
-    assert against(good) is True
-    for bad in (good.replace('*(int *)&scale', 'scale'),                    # converted, not its bits
-                good.replace('*(int *)&scale', '(int)scale'),
-                good.replace('*(int *)&scale', '*(int *)&weight'),
-                good.replace('__stdcall ', ''), good.replace('void (', 'int ('),
-                good.replace('int, int', 'short, int'), good.replace('Item *, int, int', 'Item *, int'),
-                good.replace('func_0001AAC0', 'func_0001AAD0')):
-        assert against(bad) is not True, bad
+    assert call in start
+    for new in ('((void (__stdcall *)(Item *, int, int))func_0001AAC0)(item, *(int *)&scale, kind);',
+                '((void (*)(Item *, int, int))&func_0001AAC0)(item, *(int *)&scale, kind);',
+                'void (__stdcall *f)(Item *, int, int) = (void (__stdcall *)(Item *, int, int))func_0001AAC0;\n'
+                '    f(item, *(int *)&scale, kind);'):
+        for more in ('', '\n    ' + call):                  # also where a plain call to the function stays
+            for fakematch in (True, False):
+                assert legal.legal(start.replace(call, new + more), start, fakematch=fakematch) == \
+                    'a function called as another type'
+        assert equiv.equivalent(start, start.replace(call, new), facts=facts(FLOATS))[0] is not True
+        assert legal.legal(start.replace(call, new), start.replace(call, new), fakematch=True) is None      # the start's own
 
 
-def test_the_prototype_of_a_free_function():
-    text = ('extern "C" int __cdecl f(const Thing *a, unsigned int, float x);\nstruct S { int g(int); };\n'
-            'void h(int);\nvoid h(float);\nvoid k()\n{\n    return f(a, b, c);\n}\n')
-    assert equiv.prototype(text, 'f') == ('int', '__cdecl', ('const Thing *', 'unsigned int', 'float'))
-    assert equiv.prototype(text, 'k') == ('void', '', ())
-    assert equiv.prototype(text, 'g') is None and equiv.prototype(text, 'h') is None and equiv.prototype(text, 'z') is None
+def test_a_float_copied_through_its_bits_is_reported_as_unlisted():
+    start = mutators.body_of(FLOATS, ADDR)
+    for body in made(steering.float_bits).values():
+        assert steering.unlisted(body, start) and not steering.unlisted(body, body)
+    for body in made(steering.slot_copy).values():
+        assert not steering.unlisted(body, start)
