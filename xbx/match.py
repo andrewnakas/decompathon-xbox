@@ -332,7 +332,7 @@ class Matcher:
                     v.notes.append(f'{name}: rides along at {addr:#x} (the body of a constructor or destructor; '
                                    'credited to its own unit)')
                 elif not eh and not generated:
-                    if not self._rider(block, addr, rows, v):
+                    if not self._rider(block, addr, rows, v, unit):
                         return
                     v.riders.append(addr)          # proven at its address, credited to the callee's own unit
                 else:
@@ -369,7 +369,7 @@ class Matcher:
                             is_primary)
 
         span = block.size
-        if is_primary:
+        if is_primary or addr in self._assembly_riders(unit):
             # past the function's row both sides may hold only fill (our compiler's, retail's assembler `align`):
             # that is padding between functions, not code, so it is not compared
             row = self.project.rows.get(addr)
@@ -389,11 +389,17 @@ class Matcher:
                 v.problems.append(f'{name} at {addr:#x} differs from retail: {len(diffs)} of {block.size} bytes, '
                                   f'first at +{diffs[0]:#x}')
 
-    def _rider(self, block, addr, rows, v):
+    def _assembly_riders(self, unit):
+        """The hand-written callees whose body xbx.toml lets this unit carry ([rules.assembly_riders])."""
+        return getattr(self.project, 'assembly_riders', {}).get(unit.addr, ())
+
+    def _rider(self, block, addr, rows, v, unit):
         """Whether a second function in the object is a rider (owner ruling): the body of a callee in the
         same source file, named func_XXXXXXXX for the one function-table row it is placed on, whose own unit
         is in the matched tier. Its bytes are then compared with retail there like the rest, so a rider that
-        does not compile to the callee's matched bytes fails the unit. Reports why not, else True."""
+        does not compile to the callee's matched bytes fails the unit. A hand-written callee listed for the unit
+        in [rules.assembly_riders] has no unit of its own; its bytes are compared all the same. Reports why
+        not, else True."""
         name = block.name
         named = [units.placeholder(s.name) for s in block.symbols]
         if not any(hit == ('func', addr) for hit in named) or any(units.alias(s.name) for s in block.symbols):
@@ -404,6 +410,9 @@ class Matcher:
         if len(rows) != 1 or rows[0]['_addr'] != addr:
             v.problems.append(f'{name}: a rider must be exactly the function-table row at {addr:#x}')
             return False
+        if addr in self._assembly_riders(unit):
+            v.notes.append(f'{name}: rides along at {addr:#x} (a hand-written callee: [rules.assembly_riders]; not credited)')
+            return True
         if self.strict and not self._has_matched_unit(addr):
             v.problems.append(f'{name}: a rider\'s function needs its own matched unit (func_{addr:08X}.cpp in '
                               'the matched tier) first')

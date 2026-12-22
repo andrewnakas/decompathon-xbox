@@ -634,3 +634,25 @@ def test_an_assemblers_jump_filler_is_left_out_only_for_a_listed_function_and_on
     assert filler_case(bytes.fromhex('eb0b 8da42400000000 eb02 8bff'), b'\x90' * 13) == (True, True)
     assert not filler_case(bytes.fromhex('eb0b 8da42400000000 eb01 8bff'), b'\x90' * 13)[0]
     assert not filler_case(tail, b'\x90' * 13, 4)[0]          # the row holds more than the jmp
+
+
+def test_a_listed_hand_written_callee_rides_without_a_unit_and_is_compared(tmp_path):
+    for body, ok in ((b'\x33\xc0\xc3', True), (b'\x31\xc0\xc3', False)):
+        project, obj = rider_case(tmp_path / str(ok), retail_body=body, matched=False)
+        assert not verdict(project, obj, unit_for()).ok                    # not listed
+        project.assembly_riders = {FUNC + 0x10: {CALLEE}}
+        assert not verdict(project, obj, unit_for()).ok                    # listed for another unit
+        project.assembly_riders = {FUNC: {CALLEE}}
+        v = verdict(project, obj, unit_for())
+        assert v.ok is ok and v.covers == []                               # its bytes count, its row is not credited
+
+
+def test_jump_filler_may_follow_a_ret_with_an_operand():
+    project = new_project({FUNC: 13, CALLEE: 1})
+    project.jump_filler = {FUNC}
+    tail = b'\xeb\x03' + bytes.fromhex('8d4900')
+    project.image.write(FUNC, b'\x90' * 8 + b'\xc2\x08\x00' + tail)
+    from xbx.pad import before_jump_filler
+    assert before_jump_filler(project, project.image, FUNC, 13) == 11
+    project.image.write(FUNC + 8, b'\xc1')
+    assert before_jump_filler(project, project.image, FUNC, 13) is None

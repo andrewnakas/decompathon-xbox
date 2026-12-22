@@ -109,6 +109,11 @@ class Project:
         # the only instructions each may use there
         self.assembly = {int(a, 16): {i.lower() for i in names}
                          for a, names in c.get('rules', {}).get('assembly', {}).items()}
+        # [rules.assembly_riders] "0x0015C600" = ["0x0015C280"]: hand-written callees whose assembly body a unit may
+        # carry as a rider, and [rules] naked_riders: those of them that may be naked functions
+        self.assembly_riders = {int(a, 16): {int(r, 16) for r in riders}
+                                for a, riders in c.get('rules', {}).get('assembly_riders', {}).items()}
+        self.naked_riders = {int(a, 16) for a in c.get('rules', {}).get('naked_riders', [])}
         # [rules] jump_filler: functions whose `ret` an assembler's filler follows, a jmp over padding (pad.py)
         self.jump_filler = {int(a, 16) for a in c.get('rules', {}).get('jump_filler', [])}
         self.includes = [self.path(p) for p in comp.get('includes', ['include'])]
