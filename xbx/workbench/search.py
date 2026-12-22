@@ -27,7 +27,8 @@ PENDING_BYTES = 100 << 20  # text of candidates made and not yet drawn; past it 
 PAIRS = 0.3                # share of the candidates that get a second mutation before they are scored
 STALL = 400                # candidates scored without a gain before the search starts again from other states
 SWEEP = 400                # candidates of one state scored before any is drawn at random (Search.sweep)
-FINAL_SECONDS = 60         # ... and the check of the MATCH it ends with
+FINAL_SECONDS = 60         # ... and the check of the MATCH it ends with, and of each candidate that beats the rest
+SLOW_START = 0.5           # a start that takes longer (s of processor time) is not checked whole for every candidate
 NEAR_CALLS_MIN = 4         # fewer differing instructions than this are next to some call in most functions
 NUMBERS = ('match', 'lock', 'dist', 'sem', 'frame', 'first')
 
@@ -143,9 +144,11 @@ class Search:
         self.tries = collections.Counter()
         self.wins = collections.Counter()
         self.errors = collections.Counter()
+        self.passed = collections.Counter()       # candidates it let through
         self.refused = collections.Counter()      # candidates the equivalence check refused, per mutator
         self.per_round = 12                         # candidates compiled together (one cl.exe run)
         self.proven = {hash(self.body0)}            # hashes of the bodies shown to do what the start does
+        self.verify = False                         # the start is read, but too slowly to check each candidate whole
         self.checked = True                         # whether the start can be read by equiv
         self.region = True                          # draw candidates in differing regions first
         self.compiles = 0
@@ -422,8 +425,7 @@ class Search:
             if self.late():
                 return None
             names = list(pend) + list(unmade)
-            # diminishing returns: a mutator that keeps producing neutral moves gives way
-            name = self.rng.choices(names, [self.w[n] / (1 + self.tries[n] / 300) ** 0.5 for n in names])[0]
+            name = self.rng.choices(names, [self.chance(n) for n in names])[0]
             if name in unmade:
                 self.make(st, unmade.pop(name))
                 continue
@@ -434,6 +436,22 @@ class Search:
                 return body, name, note
         st.exhausted = True
         return None
+
+    def differs(self, body):
+        """Whether the check of a whole body, of a candidate that scores better than all before, refuses it."""
+        if hash(body) in self.proven:
+            return False
+        until = min(time.monotonic() + FINAL_SECONDS, time.monotonic() + max(1.0, self.deadline - time.time()))
+        same = equiv.equivalent(self.body0, body, facts=self.facts, until=until)[0]
+        if same is True:
+            self.proven.add(hash(body))
+        return same is False
+
+    def chance(self, name):
+        """The weight a mutator is drawn with. One that keeps producing neutral moves gives way, and one whose
+        candidates the equivalence check refuses is drawn as often as they pass."""
+        passed, refused = self.passed[name], self.refused[name]
+        return self.w[name] / (1 + self.tries[name] / 300) ** 0.5 * (passed + 2) / (passed + refused + 2)
 
     def fresh(self, body, st, name):
         """Whether a candidate made from st is to be scored: not seen before, within the text rules, and shown to do
@@ -447,6 +465,7 @@ class Search:
         if not self.same(body, st.body) and self.checked:
             self.refused[name] += 1
             return False
+        self.passed[name] += 1
         return True
 
     def beam(self):
@@ -673,9 +692,15 @@ class Search:
             return start
         self.w = self.weights(start)
         try:
+            spent = time.process_time()
             equiv.summary(self.body0, facts=self.facts, until=time.monotonic() + CHECK_SECONDS)
+            spent = time.process_time() - spent
+            if spent > SLOW_START:
+                self.checked, self.verify = False, True
+                self.log(f'   one check of the whole body takes {spent:.1f} s: candidates are checked where they differ '
+                         'from the one they are made from, and the whole body of each that scores better')
         except Exception as e:  # noqa: BLE001
-            self.checked = False
+            self.checked, self.verify = False, isinstance(e, equiv.OutOfTime)
             self.log(f'   the equivalence check cannot read the start ({type(e).__name__} {str(e)[:80]}): '
                      'candidates are checked by the text rules only')
         self.log(f'== search {self.addr:08X} start {fmt(start.v)} classes {" ".join(self.classes)}; '
@@ -729,6 +754,10 @@ class Search:
                     self.errors[mut] += 1
                     continue
                 st = self.admit(body, v, parent, f'{mut}: {note}')
+                if self.verify and st.key < best.key and self.differs(st.body):
+                    self.pool.pop(st.hash, None)
+                    self.refused[mut] += 1
+                    continue
                 if st.key < parent.key:
                     self.wins[mut] += 1
                 if st.start not in near or st.key < near[st.start]:

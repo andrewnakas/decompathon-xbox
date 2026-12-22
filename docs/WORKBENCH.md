@@ -271,8 +271,10 @@ therefore in that brace style: carry the change into the unit by hand.
   its type, and a call that takes a local's address (or takes it by reference,
   by the unit's declarations) may write it. Reading a body has fixed bounds in
   time (5 s in a search) and in the nodes and size of its values: past them it
-  counts as not provable, never as equivalent. A start that is itself too slow
-  to read is searched unchecked, and a MATCH is then checked once with 60 s.
+  counts as not provable, never as equivalent. Where one check of the start
+  takes over 0.5 s, a candidate is checked only where it differs from the one
+  it is made from, and as a whole (60 s) when it scores better than all before
+  it or is the MATCH.
   A value put in a narrower place wraps (`short x = a + b;` is not `int x = a
   + b;`) unless its type or form shows that it fits; a float put in an integer
   loses its fraction; a loop is compared with what each pass leaves in the

@@ -13,7 +13,7 @@ first  retail offset of the first aligned difference; when the listings align
 vector() takes a Verdict or anything with its fields: ok, addr, ours (our
 function's bytes), mask (offsets of relocation bytes in ours), retail, first.
 """
-import difflib, re
+import difflib, functools, re
 
 from .. import lockstep
 from . import asm
@@ -23,6 +23,19 @@ def aligned(x, y):
     """Opcodes aligning retail instructions x with ours y (texts at level reloc)."""
     sm = difflib.SequenceMatcher(None, [i.text for i in x], [i.text for i in y], autojunk=False)
     return sm.get_opcodes()
+
+
+@functools.lru_cache(maxsize=8)
+def _retail(data, addr, floor):
+    """Retail's listing: the same one for every candidate of a function."""
+    return asm.decode(data, addr, floor=floor)
+
+
+@functools.lru_cache(maxsize=4)
+def _sides(theirs, addr, data, masked, floor):
+    """(retail's listing, ours, aligned): what vector and code_vector both read of a function without tables."""
+    x, y = _retail(theirs, addr, floor), asm.ours(data, masked, floor)
+    return x, y, aligned(x, y)
 
 
 def retail_bytes(verdict, size=None):
@@ -40,8 +53,7 @@ def vector(verdict, floor, size=None):
     theirs = retail_bytes(verdict, size)
     b = asm.strip_pad(data)
     count, _, _ = lockstep.differing_instructions(b, 0, theirs, addr, {o for o in masked if o < len(b)})
-    x, y = asm.decode(theirs, addr, floor=floor), asm.ours(data, masked, floor)
-    ops = aligned(x, y)
+    x, y, ops = _sides(theirs, addr, bytes(data), frozenset(masked), floor)
     dist = sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in ops if op != 'equal')
     first = next((x[i1].off if i1 < len(x) else len(theirs) for op, i1, i2, j1, j2 in ops if op != 'equal'), -1)
     if first < 0:
@@ -76,6 +88,7 @@ def key(v):
 # csem instead: the same measures over the instructions before the first table.
 # `xbx diff` and the gates keep the numbers above unchanged.
 
+@functools.lru_cache(maxsize=8)
 def _code_end(data, base):
     """Offset where data's instructions end and its switch tables begin (len(data) if none)."""
     import capstone
@@ -94,9 +107,8 @@ def _ours_code_end(data, masked):
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
     md.detail = True
     end, off = len(data), 0
-    while off < end:
-        ins = next(md.disasm(bytes(data[off:off + 16]), off, count=1), None)
-        if ins is None:
+    for ins in md.disasm(bytes(data), 0):
+        if off >= end:
             break
         for op in ins.operands:
             if op.type == cs_x86.X86_OP_MEM and op.mem.base == 0 and op.mem.index and op.mem.disp:
@@ -119,9 +131,11 @@ def code_vector(verdict, floor, size=None):
     o_end = _ours_code_end(data, verdict.mask)
     if o_end == len(data) and t_end < len(theirs):
         o_end = max(0, len(data) - (len(theirs) - t_end))     # ours not found: assume the same table size
-    x = asm.decode(theirs[:t_end], verdict.addr, floor=floor)
-    y = asm.ours(data[:o_end], {o for o in verdict.mask if o < o_end}, floor)
-    ops = aligned(x, y)
+    if o_end == len(data):
+        data, masked = bytes(verdict.ours), frozenset(verdict.mask)
+    else:
+        data, masked = data[:o_end], frozenset(o for o in verdict.mask if o < o_end)
+    x, y, ops = _sides(theirs[:t_end], verdict.addr, bytes(data), masked, floor)
     dist = sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in ops if op != 'equal')
     a, c = asm.bag(x), asm.bag(y)
     sem = sum((a - c).values()) + sum((c - a).values())

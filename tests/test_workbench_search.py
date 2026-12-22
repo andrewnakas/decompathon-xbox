@@ -219,7 +219,7 @@ def test_search_stops_where_the_body_is_not_what_differs(bench, monkeypatch):
 def clock(monkeypatch):
     """search.py's clock, moved on by hand: a slow step is one that moves it."""
     now = [1000.0]
-    monkeypatch.setattr(search, 'time', types.SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic, strftime=lambda f: '00:00:00 '))
+    monkeypatch.setattr(search, 'time', types.SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic, process_time=time.process_time, strftime=lambda f: '00:00:00 '))
     return now
 
 
@@ -473,3 +473,30 @@ def test_the_start_is_swept_before_anything_is_drawn(bench, monkeypatch):
     monkeypatch.setattr(mutators, 'FAKEMATCH', False)
     s.swept = None
     assert s.sweep(st) == []
+
+
+def test_a_mutator_whose_candidates_are_refused_is_drawn_less(bench):
+    s = search.Search(ADDR, seconds=60, beam=2, seed=0, log=lambda l: None)
+    s.w = {'a': 30.0, 'b': 1.0}
+    assert s.chance('a') == 30 and s.chance('b') == 1
+    s.refused['a'] = 86
+    assert s.chance('a') < s.chance('b')
+    s.passed['a'] = 86
+    assert s.chance('a') > 10
+
+
+def test_a_start_slow_to_check_has_only_its_better_candidates_checked_whole(bench, monkeypatch):
+    monkeypatch.setattr(search, 'SLOW_START', -1)
+    whole = []
+    real = search.equiv.equivalent
+    monkeypatch.setattr(search.equiv, 'equivalent', lambda a, b, *x, **y: whole.append(b) or real(a, b, *x, **y))
+    lines = []
+    s = search.Search(ADDR, seconds=60, beam=4, seed=1, only=THREE, log=lines.append)
+    best = s.run()
+    assert best.v['match'] and len(whole) <= 6 < s.compiles
+    assert not any('UNCHECKED' in l for l in lines) and any('one check of the whole body takes' in l for l in lines)
+    refused = []
+    monkeypatch.setattr(search.equiv, 'equivalent', lambda a, b, *x, **y: refused.append(b) or (False, 'no'))
+    monkeypatch.setattr(search.equiv, 'local_change', lambda *x, **y: False)
+    s = search.Search(ADDR, seconds=3, beam=4, seed=1, only=THREE, log=lambda l: None)
+    assert not s.run().v['match'] and refused

@@ -1102,6 +1102,99 @@ def _conds_in(e, facts):
     return tuple(_conds_in(x, facts) if isinstance(x, tuple) else x for x in e)
 
 
+def _value_reads(e, ids, fields):
+    """Whether e reads memory, with the names (ids) and members (fields) its value depends on."""
+    k = e[0]
+    if k == 'id':
+        ids.add(e[1])
+        return False
+    if k == 'mem':
+        fields.add(e[2])
+        _value_reads(e[1], ids, fields)
+        return True
+    if k == 'un' and e[1] == '&':
+        return _address_reads(e[2], ids, fields)
+    parts = [_value_reads(x, ids, fields) for x in e[1:] if isinstance(x, tuple)]
+    return any(parts) or k == 'idx' or k == 'un' and e[1] == '*'
+
+
+def _address_reads(place, ids, fields):
+    """The same for the address of a place: the pointers and indices that lead to it, not what it holds."""
+    k = place[0]
+    if k == 'id':
+        return False
+    if k == 'mem' and not place[3]:
+        return _address_reads(place[1], ids, fields)
+    parts = [_value_reads(x, ids, fields) for x in place[1:] if isinstance(x, tuple)]
+    return any(parts)
+
+
+def _may_move(tree, ids, fields, memory, facts):
+    """Whether tree may write one of the names or members, or memory that is read (memory)."""
+    if isinstance(tree, list):
+        return any(_may_move(x, ids, fields, memory, facts) for x in tree)
+    if not isinstance(tree, tuple):
+        return False
+    k, target = tree[:1], None
+    if k == ('asg',):
+        target = tree[2]
+    elif k in (('post',), ('pre',)):
+        target = tree[2]
+    elif tree[:2] == ('un', '&') and tree[2][0] == 'id' and tree[2][1] in ids:
+        return True
+    elif k == ('call',) and tree[1][:1] == ('id',) and facts:
+        args = [tree[2][n] for n in facts.refs(tree[1][1]) if n < len(tree[2])]
+        if any(a[0] == 'id' and a[1] in ids or a[0] == 'mem' and a[2] in fields for a in args):
+            return True
+    if target is not None:
+        while target[0] == 'cast':
+            target = target[2]
+        if target[0] == 'id' and target[1] in ids or target[0] == 'mem' and target[2] in fields \
+                or target[0] not in ('id', 'mem') and (memory or target[0] not in ('idx', 'un')):
+            return True
+    return any(_may_move(x, ids, fields, memory, facts) for x in tree if isinstance(x, (tuple, list)))
+
+
+def _put(tree, name, place):
+    """tree with the name read as the place."""
+    if isinstance(tree, list):
+        return [_put(x, name, place) for x in tree]
+    if not isinstance(tree, tuple):
+        return tree
+    return place if tree == ('id', name) else tuple(_put(x, name, place) for x in tree)
+
+
+def _references(stmts, facts):
+    """The statements with each local reference (`T &r = p->n;`) read as the place it names, when nothing moves
+    that place up to its last use: writes through it are then writes to the place. Others stay as they are."""
+    out, rest = [], list(stmts)
+    while rest:
+        st = rest.pop(0)
+        if st[0] == 'decl' and len(st[1]) == 1 and st[2][0].rstrip().endswith('&'):
+            (name, place, array), t = st[1][0], st[2][0]
+            while place is not None and place[0] == 'cast' and place[1].endswith('&'):
+                place = None
+            own = facts.etype(place) if place is not None and facts else None
+            ids, fields = set(), set()
+            if place is not None and not array and _simple(place) and (place[0] in ('id', 'mem', 'idx') or place[:2] == ('un', '*')) \
+                    and ('const' not in t or own and plain_type(own) == plain_type(t.rstrip()[:-1])) \
+                    and name not in _ids(place, set()) and name not in [n for n, _ in _declared(rest, [])] \
+                    and not {n for n, _ in _declared(rest, [])} & _ids(place, set()):
+                memory = _address_reads(place, ids, fields)
+                last = max((n for n, x in enumerate(rest) if name in _ids(x, set())), default=-1) + 1
+                used = _put(rest[:last], name, place)
+                if not _may_move(used, ids, fields, memory, facts):
+                    rest = used + rest[last:]
+                    continue
+        out.append(st if st[0] == 'decl' else tuple(_references(x, facts) if isinstance(x, list) else
+                                                    _references([x], facts)[0] if isinstance(x, tuple) and x[:1] in _NESTED else x
+                                                    for x in st))
+    return out
+
+
+_NESTED = (('block',), ('if',), ('while',), ('do',), ('for',), ('switch',))
+
+
 def normalise(stmts, facts=None):
     """The statements with memset/memcpy of a known extent, counted fill and copy loops and runs of
     element stores in one form, and sign-bit tests of signed values read as `< 0`."""
@@ -1137,7 +1230,10 @@ def _normal_stmt(st, facts):
         f = _fill(st[1], facts)
         if f is not None:
             return f
-        return [('expr', _conds_in(st[1], facts))]
+        e = st[1]
+        if e[0] == 'post':                  # nobody reads which value it gives
+            e = ('pre', *e[1:])
+        return [('expr', _conds_in(e, facts))]
     if k == 'return' and st[1] is not None:
         return [('return', _conds_in(st[1], facts))]
     return [st]
@@ -2151,8 +2247,7 @@ def summary(body, types=(), facts=None, until=None):
 
 
 def summary_uncached(body, types=(), facts=None):
-    toks = tokenize(body)
-    stmts = normalise(parse_block(toks, set(types)), facts)
+    stmts = _read(body, types, facts)
     r = Runner(facts.parameters if facts else (), facts)
     try:
         r.arrays = {n for n, own in _declared(stmts, []) if own}     # known before a loop's body is read
@@ -2242,9 +2337,11 @@ def same_logic(oa, ob, samples=4096):
     return True
 
 
-@functools.lru_cache(maxsize=4)
-def _statements(body, types, facts):
-    return normalise(parse_block(tokenize(body), set(types)), facts)
+def _read(body, types, facts):
+    return normalise(_references(parse_block(tokenize(body), set(types)), facts), facts)
+
+
+_statements = functools.lru_cache(maxsize=4)(_read)
 
 
 def _pointed_at(x, acc):
@@ -2331,6 +2428,8 @@ def local_change(a, b, types=(), facts=None, until=None):
     global _order
     types = tuple(sorted(types))
     x, y = _statements(a, types, facts), _statements(b, types, facts)
+    if x == y:
+        return True
     declared = _declared(x, []) + _declared(y, [])
     arrays = {n for n, own in declared if own}
     if any(_kept_address(z) or _array_kept(z, arrays) for z in (x, y)):

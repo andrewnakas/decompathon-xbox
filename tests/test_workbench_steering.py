@@ -454,3 +454,36 @@ def test_equiv_a_mask_hides_a_wrap_it_is_within():
     assert change('= item->total & 0x1ffff;', '= item->total;\n    sum &= 0x1ffff;', wide) is not True
     signed = text.replace('unsigned short sum = item->total & 0xff', 'int sum = item->total & 0xffff')
     assert change('= item->total & 0xffff;', '= (signed char)item->total;\n    sum &= 0xffff;', signed) is not True
+
+
+def test_equiv_reads_a_reference_as_the_place_it_names():
+    start = '\n    while (p)\n    {\n        g(p);\n        p->n -= 2;\n        a[i].m = p->q->k;\n        p = p->next;\n    }\n'
+
+    def against(old, new):
+        assert old in start
+        return equiv.equivalent(start, start.replace(old, new))[0]
+    assert against('p->n -= 2;', 'int &r = p->n;\n        r -= 2;') is True
+    assert against('g(p);\n        p->n -= 2;', 'int &r = p->n;\n        g(p);\n        r -= 2;') is True
+    assert against('p->n -= 2;', 'int &r = p->n;\n        r -= 3;') is False
+    assert against('p->n -= 2;', 'int &r = p->m;\n        r -= 2;') is False
+    assert against('p->n -= 2;', 'int r = p->n;\n        r -= 2;') is False                      # a copy
+    assert against('a[i].m = p->q->k;', 'int &r = a[i].m;\n        r = p->q->k;') is True
+
+
+def test_equiv_a_reference_stays_where_it_was_bound():
+    start = '\n    p->n = 1;\n    p = p->next;\n    p->n = 2;\n    f(p);\n'
+    assert equiv.equivalent(start, start.replace('p->n = 1;\n', 'int &r = p->n;\n    r = 1;\n').replace(
+        '    p->n = 2;', '    r = 2;'))[0] is not True
+    start = '\n    p->q->n = 1;\n    p->q = 0;\n    x[j] = 3;\n    f(p);\n'
+    assert equiv.equivalent(start, '\n    int &r = p->q->n;\n    p->q = 0;\n    r = 1;\n    x[j] = 3;\n    f(p);\n')[0] is not True
+    start = '\n    x[j].n = 1;\n    j++;\n    x[j].n = 2;\n'
+    assert equiv.equivalent(start, '\n    int &r = x[j].n;\n    r = 1;\n    j++;\n    r = 2;\n')[0] is not True
+    start = '\n    p->n = 1;\n    ++p;\n    p->n = 2;\n'
+    assert equiv.equivalent(start, '\n    int &r = p->n;\n    r = 1;\n    ++p;\n    r = 2;\n')[0] is not True
+
+
+def test_equiv_reads_references_where_the_whole_body_is_compared():
+    start = '\n    f(1);\n    if (a)\n    {\n        p->n--;\n    }\n    g(2);\n    p->m = 1;\n    p->k = 2;\n'
+    other = start.replace('p->n--;', 'int &r = p->n;\n        --r;').replace('p->m = 1;\n    p->k = 2;', 'p->k = 2;\n    p->m = 1;')
+    assert equiv.summary(start) == equiv.summary(start.replace('p->n--;', 'int &r = p->n;\n        --r;'))
+    assert equiv.equivalent(start, other)[0] == equiv.equivalent(start, start.replace('p->m = 1;\n    p->k = 2;', 'p->k = 2;\n    p->m = 1;'))[0]
