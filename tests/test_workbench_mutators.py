@@ -174,7 +174,7 @@ def test_sampled_mutations_are_deterministic_for_a_seed():
 
 
 def test_names_are_unique_and_weights_name_real_mutators():
-    assert len(mutators.NAMES) == len(mutators.ALL) + len(mutators.STEERING)
+    assert len(mutators.NAMES) == len(mutators.ALL)
     named = set()
     for table in list(mutators.CLASS_WEIGHTS.values()) + list(mutators.HINT_WEIGHTS.values()):
         named |= set(table)

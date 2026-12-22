@@ -18,7 +18,13 @@ a call, is a different value. Members, globals, parameters: anything the body
 does not declare is memory. Loops are not unrolled (except a `for` from 0 to a
 constant of at most 8 whose counter the body does not write): a loop is one
 effect, the set of paths of its body (with the step), and every variable the
-loop writes is unknown after it.
+loop writes is unknown after it. A loop the text shows to run once (a flag its
+body sets, `do { } while (0)`) is its body.
+
+`volatile` changes how a value is fetched, not which: a volatile local is a
+local, and `*(T volatile *)&place` is the place when T is its type (the bits of
+the place when both are 4-byte scalars of other types). A local whose address a
+call takes is written by that call, and what it held is one of the call's effects.
 
 Library fills read as what they do: memset(p, 0, size) and memcpy(d, s, size)
 whose extent the text tells (sizeof the place, or N * sizeof(p[0])), a counted
@@ -141,7 +147,7 @@ class Parser:
             if self.t[j] not in TYPE_WORDS and self.t[j] != '::':
                 words += 1
             j += 1
-        while j < len(self.t) and self.t[j] in ('*', '&', 'const'):
+        while j < len(self.t) and self.t[j] in ('*', '&', 'const', 'volatile'):
             j += 1
         if j >= len(self.t) or self.t[j] != ')' or j == k:
             return None
@@ -351,7 +357,7 @@ def _declaration(toks, k, known_types):
     named = [w for w in words if w not in TYPE_WORDS and w not in ('static', 'register', '::')]
     # type words then (pointer stars) then a name: `T name`, `T *name`, `unsigned name`
     stars = j
-    while stars < len(toks) and toks[stars] in ('*', '&', 'const'):
+    while stars < len(toks) and toks[stars] in ('*', '&', 'const', 'volatile'):
         stars += 1
     if stars > j:          # T *name
         if stars < len(toks) and re.fullmatch(r'[A-Za-z_]\w*', toks[stars]) and words:
@@ -363,7 +369,7 @@ def _declaration(toks, k, known_types):
     if j == len(toks) or toks[j] in ('=', ';', '[', ',', '('):
         typ = words[:-1]
         if all(w in TYPE_WORDS or w in ('static', 'register') for w in typ) or (
-                len([w for w in typ if w not in TYPE_WORDS]) == 1 and
+                len([w for w in typ if w not in TYPE_WORDS and w != '::']) - typ.count('::') == 1 and
                 (typ[-1] in known_types or re.match(r'[A-Z_]', [w for w in typ if w not in TYPE_WORDS][0]) or
                  any(w in TYPE_WORDS for w in typ))):
             if j < len(toks) and toks[j] == '(' and not any(w in TYPE_WORDS for w in typ):
@@ -373,7 +379,7 @@ def _declaration(toks, k, known_types):
 
 
 def parse_block(toks, types):
-    """[statement] from tokens. Statements: ('expr', e) ('decl', [(name, init or None, is_array)])
+    """[statement] from tokens. Statements: ('expr', e) ('decl', [(name, init or None, is_array)], types)
     ('if', c, then, else) ('while', c, body) ('do', body, c) ('for', init, c, step, body) ('switch', x, items)
     ('case', value) ('default',) ('return', e) ('break',) ('continue',) ('block', stmts)."""
     out, k = [], 0
@@ -448,15 +454,18 @@ def parse_stmt(toks, k, types):
             (k + 2 >= len(toks) or toks[k + 2] != ':'):
         raise Unsupported('label')
     e = _until(toks, k)
+    if x == '__declspec':                      # __declspec(align(16)) T name;
+        k = _match(toks, k + 1, '(', ')') + 1
     st = toks[k:e]
     d = _declaration(st, 0, types)
     if d is not None:
-        return ('decl', _declarators(st, d, types)), e + 1
+        return ('decl', *_declarators(st, d, types)), e + 1
     return ('expr', parse_expr(st, types)), e + 1
 
 
 def _declarators(st, k, types):
-    """[(name, init, array)] of the declarators after the type tokens st[:k]."""
+    """([(name, init, array)], (type of each)) of the declarators after the type tokens st[:k]."""
+    kinds = []
     out, parts, depth, cur = [], [], 0, []
     for t in st[k:]:
         if t in '([{':
@@ -470,7 +479,9 @@ def _declarators(st, k, types):
             cur.append(t)
     parts.append(cur)
     for p in parts:
-        while p and p[0] in ('*', '&', 'const'):
+        words = [t for t in st[:k] if t not in ('static', 'register')]
+        while p and p[0] in ('*', '&', 'const', 'volatile'):
+            words.append(p[0])
             p = p[1:]
         if not p:
             raise Unsupported('declarator')
@@ -493,7 +504,36 @@ def _declarators(st, k, types):
         elif rest:
             raise Unsupported('declarator tail')
         out.append((name, init, array))
-    return out
+        kinds.append(plain_type(' '.join(words)) + (' []' if array else ''))
+    return out, tuple(kinds)
+
+
+def plain_type(t):
+    """A type's text without const, volatile and struct words, one space between tokens."""
+    return ' '.join(w for w in re.findall(r'\w+|::|\S', t) if w not in ('const', 'volatile', 'struct', 'class', 'enum',
+                                                                       'union'))
+
+
+# the scalar types of 4 bytes by what their bits mean; every pointer is its own kind, 4 bytes too
+FOUR_BYTES = {'int': 'int', 'long': 'int', 'signed int': 'int', 'signed long': 'int', 'signed': 'int', 'long int': 'int',
+              'unsigned int': 'unsigned', 'unsigned long': 'unsigned', 'unsigned': 'unsigned',
+              'unsigned long int': 'unsigned', 'float': 'float'}
+
+
+def _kind(t):
+    """Two types with one kind hold the same value in the same bits."""
+    return FOUR_BYTES.get(t, t)
+
+
+def _four(t):
+    return t in FOUR_BYTES or t.endswith('*')
+
+
+def reinterpret(to, frm, v):
+    """The value whose bits are those of v (a 4-byte frm) read as a to: there and back is v itself."""
+    if v[0] == 'bits' and v[1] == frm:
+        frm, v = v[2], v[3]
+    return v if to == frm else ('bits', to, frm, v)
 
 
 def _split_args(toks):
@@ -519,11 +559,13 @@ def _split_args(toks):
 class Facts:
     """What the equivalence check may know beyond the body, for the forms whose meaning depends on
     types: arrays (name -> (element type, dims), dims[k] None when not a literal; from array_table)
-    and etype(text) -> the declared type of an expression, or None. Compared by identity."""
+    etype(text) -> the declared type of an expression, or None, and refs(name) -> the positions of the
+    parameters a function takes by reference and may write (ref_params). Compared by identity."""
 
-    def __init__(self, arrays=None, etype=None):
+    def __init__(self, arrays=None, etype=None, refs=None):
         self.arrays = dict(arrays or {})
         self._etype = etype
+        self.refs = refs or (lambda name: ())
         self._types = {}
 
     def etype(self, tree):
@@ -598,6 +640,17 @@ def array_table(text):
     return out
 
 
+def ref_params(text, name):
+    """The positions of the parameters the text declares for a function of this name as `T &` (not const:
+    the callee may write what it is given), over every declaration of the name."""
+    out = set()
+    for m in re.finditer(r'[\w\*&>]\s+(?:__\w+\s+)?(?:\w+::)*[\*&]*%s\s*\(([^();{}]*)\)\s*(?:const\s*)?[;{:=]' % re.escape(name), text):
+        for n, part in enumerate(m.group(1).split(',')):
+            if re.match(r'(?!.*\bconst\b)[\w\s:\*]+&\s*\w*\s*(?:=.*)?$', part.strip()):
+                out.add(n)
+    return frozenset(out)
+
+
 def _dim(text):
     t = text.strip()
     if re.fullmatch(r'0[xX][0-9a-fA-F]+|\d+', t):
@@ -658,6 +711,16 @@ def _ids(e, acc):
     elif isinstance(e, list):
         for x in e:
             _ids(x, acc)
+    return acc
+
+
+def _declared(st, acc):
+    """(name, whether it is an array) of every declaration in a statement tree, into acc."""
+    if isinstance(st, tuple) and st[:1] == ('decl',):
+        acc += [(n, array) for n, _, array in st[1]]
+    elif isinstance(st, (tuple, list)):
+        for x in st:
+            _declared(x, acc)
     return acc
 
 
@@ -1061,6 +1124,9 @@ def bump(s):
     s.version['calls'] = s.version.get('calls', 0) + 1
 
 
+KNOWN = {'<': lambda a, b: a < b, '<=': lambda a, b: a <= b, '==': lambda a, b: a == b, '!=': lambda a, b: a != b}
+
+
 class State:
     __slots__ = ('env', 'version', 'stores', 'effects', 'conds', 'ret', 'done', 'flow')
 
@@ -1092,11 +1158,44 @@ class State:
 
 
 class Runner:
-    def __init__(self, locals_):
+    def __init__(self, locals_, facts=None):
         self.locals = set(locals_)
+        self.facts = facts
+        self.types = {}           # local name -> its declared type (plain_type)
         self.paths = 0
-        self.loop_id = 0
         self.arrays = set()
+
+    def type_of(self, e):
+        """The declared type of a place, or None: a local's from this body, anything else from Facts."""
+        if e[0] == 'id' and e[1] in self.locals:
+            return self.types.get(e[1])
+        if e[0] == 'id' and self.facts and e[1] in self.facts.arrays:
+            return None
+        t = self.facts.etype(e) if self.facts else None
+        return plain_type(t) if t else None
+
+    def view(self, e):
+        """(place, None) when e is `*&place` or `*(T *)&place` with T the place's own type (const and
+        volatile aside): e then is the place. (place, (T, type of place)) when both are scalars of 4
+        bytes: e is the place's bits read as a T. Else None."""
+        if e[0] != 'un' or e[1] != '*':
+            return None
+        x, to = e[2], None
+        while x[0] == 'cast':
+            to = to or x[1]                 # the outermost cast says how the bits are read
+            x = x[2]
+        if x[0] != 'un' or x[1] != '&':
+            return None
+        place = x[2]
+        if to is None:
+            return place, None
+        to, own = plain_type(to), self.type_of(place)
+        if own is None or not to.endswith('*'):
+            return None
+        to = to[:-1].rstrip()
+        if _kind(to) == _kind(own):
+            return place, None
+        return (place, (_kind(to), _kind(own))) if _four(to) and _four(own) else None
 
     # -- values
     def lvalue(self, e, s):
@@ -1125,6 +1224,9 @@ class Runner:
                     return ('local', inner[1] + '[' + repr(self.value(e[2], s)) + ']')
             return ('mem', ('idx', self.value(base, s), self.value(e[2], s)))
         if e[0] == 'un' and e[1] == '*':
+            seen = self.view(e)
+            if seen and seen[1] is None:
+                return self.lvalue(seen[0], s)
             return ('mem', ('deref', self.value(e[2], s)))
         if e[0] == 'cast':
             return self.lvalue(e[2], s)
@@ -1137,6 +1239,8 @@ class Runner:
             root = re.match(r'[A-Za-z_]\w*', lv[1]).group(0)
             if root in s.env and s.env[root] == ('uninit',):
                 return ('uninit', lv[1])
+            if root in s.env and s.env[root][0] in ('loopvar', 'after', 'out'):
+                return ('part', s.env[root], lv[1])      # a member of what a loop or a callee wrote
             return ('local?', lv[1])
         place = canon(lv[1])
         if place in s.stores:
@@ -1169,9 +1273,17 @@ class Runner:
         if k in ('num', 'flt', 'str', 'sizeof'):
             return [(s, e)]
         if k == 'id':
+            if e[1] in self.arrays and e[1] in self.locals:
+                return [(s, ('addr', ('local', e[1])))]          # an array's name is its address
             if e[1] in self.locals:
                 return [(s, self.read(('local', e[1]), s))]
             return [(s, self.read(('mem', ('id', e[1])), s))]      # a member or global: a pending store first
+        if k == 'un' and e[1] == '*':
+            seen = self.view(e)
+            if seen and seen[1] is None:
+                return self.values(seen[0], s)
+            if seen:
+                return [(s2, reinterpret(*seen[1], v)) for s2, v in self.values(seen[0], s)]
         if k in ('mem', 'idx') or k == 'un' and e[1] == '*':
             out = []
             for s2, _ in self._eval_parts(e, s):
@@ -1187,6 +1299,10 @@ class Runner:
             return [(s, ('addr', lv[1] if lv[0] == 'mem' else ('local', lv[1])))]
         if k == 'un':
             return [(s2, ('un', e[1], v)) for s2, v in self.values(e[2], s)]
+        if k == 'cast' and e[2][:2] == ('un', '&') and plain_type(e[1]).endswith('*'):
+            own = self.type_of(e[2][2])                     # (T *)&place, T the place's own type: its address
+            if own and _kind(plain_type(e[1])[:-1].rstrip()) == _kind(own):
+                return self.values(e[2], s)
         if k == 'cast':
             return [(s2, canon(('cast', e[1], v))) for s2, v in self.values(e[2], s)]
         if k == 'bin' and e[1] in ('&&', '||'):
@@ -1233,7 +1349,9 @@ class Runner:
                 # arguments last to first, as cl evaluates and pushes them (C++ leaves the order open), so a
                 # call nested in a later argument runs before an earlier argument's read, as in the code
                 args_states = [(s1, [])]
-                for a in reversed(e[2]):
+                refs = self.by_reference(e)
+                for n in range(len(e[2]) - 1, -1, -1):
+                    a = refs.get(n, e[2][n])
                     nxt = []
                     for s2, done in args_states:
                         for s3, v in self.values(a, s2):
@@ -1241,12 +1359,21 @@ class Runner:
                     args_states = nxt
                 for s2, args in args_states:
                     s2.flush()
+                    given = self.given((f, tuple(args)), s2)
                     s2.effects.append(('call', f, tuple(args)))
                     bump(s2)
+                    for n in given:
+                        self.write(('local', n), ('out', n, s2.version['calls']), s2)
                     out.append((s2, ('result', f, tuple(args), s2.version['calls'])))
             return out
         if k == 'asg':
             out = []
+            seen = self.view(e[2])
+            if seen and seen[1] and e[1] == '=' and seen[0][0] == 'id' and seen[0][1] in self.locals:
+                for s1, rhs in self.values(e[3], s):      # a local written through its bits
+                    self.write(('local', seen[0][1]), reinterpret(seen[1][1], seen[1][0], rhs), s1)
+                    out.append((s1, rhs))
+                return out
             for s1, rhs in self.values(e[3], s):
                 lv = self.lvalue(e[2], s1)
                 if e[1] != '=':
@@ -1286,6 +1413,38 @@ class Runner:
                 out += self.values(e[2], s1)
             return out
         raise Unsupported(f'expression {k}')
+
+    def by_reference(self, e):
+        """position -> `&place` for the arguments of a call that a parameter takes by reference."""
+        name = e[1][1] if e[1][0] == 'id' else e[1][2] if e[1][0] == 'mem' else None
+        out = {}
+        for n in self.facts.refs(name.split('::')[-1]) if self.facts and name else ():
+            a = e[2][n] if n < len(e[2]) else ('num', 0)
+            while a[0] == 'cast' and a[1].endswith('&'):
+                a = a[2]
+            if a[0] in ('id', 'mem', 'idx') or a[:2] == ('un', '*'):
+                out[n] = ('un', '&', a)
+        return out
+
+    def given(self, v, s):
+        """The locals whose address a call takes, in order: what they hold now is an effect (the callee may
+        read it), and the callee may write them."""
+        names, todo = [], [v]
+        while todo:
+            x = todo.pop()
+            if not isinstance(x, tuple):
+                continue
+            if len(x) == 2 and x[0] == 'local' and isinstance(x[1], str):
+                n = re.match(r'\w+', x[1]).group(0)
+                if n not in names:
+                    names.append(n)
+            elif x[:1] not in (('result',), ('newobj',), ('read',)):       # what an earlier call gave back is not the address
+                todo += x
+        for n in sorted(names):
+            held = [(k, w) for k, w in s.env.items() if re.match(r'\w+', k).group(0) == n and w != ('uninit',)]
+            if held:
+                s.effects.append(('given', n, frozenset(held)))
+        return sorted(names)
 
     def _callee(self, f, s):
         if f[0] == 'id':
@@ -1359,6 +1518,8 @@ class Runner:
             return [(s1, not p) for s1, p in self.cond_split(c[2], s)]
         for s1, v in self.values(c, s):
             atom, pol = truth(v)
+            if atom[0] == 'bin' and atom[1] in KNOWN and atom[2][0] == atom[3][0] == 'num':
+                atom = ('num', int(KNOWN[atom[1]](atom[2][1], atom[3][1])))
             if atom[0] == 'num':
                 out.append((s1, (atom[1] != 0) == pol))
                 continue
@@ -1376,8 +1537,9 @@ class Runner:
             return [s2 for s2, _ in self.values(st[1], s)]
         if k == 'decl':
             states = [s]
-            for name, init, array in st[1]:
+            for (name, init, array), kind in zip(st[1], st[2]):
                 self.locals.add(name)
+                self.types[name] = kind
                 if array:
                     self.arrays.add(name)
                 nxt = []
@@ -1485,6 +1647,16 @@ class Runner:
                     root = root[1] if root[0] != 'cast' else root[2]
                 if root[0] == 'id':
                     acc.add(root[1])
+            if st and st[0] == 'un' and st[1] == '&' or st and st[0] == 'call' and st[1][0] == 'mem' and not st[1][3]:
+                root = st[2] if st[0] == 'un' else st[1][1]       # a callee may write it
+                while root[0] in ('mem', 'idx') and not (root[0] == 'mem' and root[3]):
+                    root = root[1]
+                if root[0] == 'id':
+                    acc.add(root[1])
+            if st and st[0] == 'call':
+                acc.update(a[1] for a in st[2] if a[0] == 'id' and a[1] in self.arrays)
+                for a in self.by_reference(st).values():
+                    self.assigned(a, acc)
             if st and st[0] == 'decl':
                 for name, _, _ in st[1]:
                     acc.add(name)
@@ -1495,6 +1667,56 @@ class Runner:
             for x in st:
                 self.assigned(x, acc)
         return acc
+
+    def stored(self, st, own, acc):
+        """The alias classes of memory a statement of a loop may store to. own: names that are locals."""
+        if isinstance(st, list):
+            for x in st:
+                self.stored(x, own, acc)
+            return acc
+        if not isinstance(st, tuple):
+            return acc
+        if st and (st[0] == 'asg' or st[0] in ('pre', 'post')):
+            tgt = st[2]
+            while tgt[0] == 'cast':
+                tgt = tgt[2]
+            root = tgt
+            while root[0] == 'mem' and not root[3] or root[0] == 'idx' and root[1][0] != 'id' \
+                    or root[0] == 'idx' and root[1][1] in self.arrays:
+                root = root[1]
+            if not (root[0] == 'id' and root[1] in own):
+                acc.add(alias_class(tgt))
+        for x in st:
+            if isinstance(x, (tuple, list)):
+                self.stored(x, own, acc)
+        return acc
+
+    def once(self, k, c, step, body, s):
+        """The states after a loop that runs at most once by a flag or a constant (`int once = 0; while (!once)
+        { ...; once = 1; }`, `do { ... } while (0)`, `for (;;) { ...; break; }`), or None when the text
+        does not decide it."""
+        flag = c[2] if c[0] == 'un' and c[1] == '!' else c[2] if c[0] == 'bin' and c[3][0] == 'num' else c
+        if flag[0] != 'num' and not (flag[0] == 'id' and flag[1] in self.locals) or step is not None:
+            return None
+        out, first = [], [(s.copy(), True)]
+        if k != 'do':
+            first = self.cond_split(c, first[0][0])
+        if len(first) != 1:
+            return None
+        state, enters = first[0]
+        if not enters:
+            return [state]
+        for r in self.run([body], [state]):
+            if r.flow == 'break':
+                r.flow = None
+            elif not r.done:
+                r.flow = None               # continue goes to the test, like the end of the body
+                again = self.cond_split(c, r)
+                if len(again) != 1 or again[0][1]:
+                    return None
+                r = again[0][0]
+            out.append(r)
+        return out
 
     def loop(self, st, s):
         k = st[0]
@@ -1508,21 +1730,35 @@ class Runner:
             c, step, body, states = st[1], None, st[2], [s]
         else:
             c, step, body, states = st[2], None, st[1], [s]
-        written = self.assigned(body, set()) | (self.assigned(('expr', step), set()) if step else set())
+        written = self.assigned([body, ('expr', c), ('expr', step or ('num', 0))], set())
+        stored = self.stored([body, ('expr', c), ('expr', step or ('num', 0))], self.locals | written, set())
         out = []
         for s0 in states:
-            self.loop_id += 1
-            lid = self.loop_id
+            passed = self.once(k, c, step, body, s0)
+            if passed is not None:
+                out += passed
+                continue
             # the body runs from a state where everything the loop writes is unknown
             entry = s0.copy()
             for n in written:
                 if n in self.locals:
-                    entry.env[n] = ('loopvar', n)
+                    self.write(('local', n), ('loopvar', n), entry)
+            for a in stored:              # and so is memory of the classes it stores to
+                entry.version[a] = entry.version.get(a, 0) + 1
             entry.flush()
             mark = len(entry.effects)
             entry_conds = len(entry.conds)
             sigs = set()
-            first = [entry] if k == 'do' else [x for x, p in self.cond_split(c, entry) if p]
+            first, tests = [entry], None
+            if k != 'do':
+                # the test by its values, not its text: a renamed or copied local in it is the same test
+                split = self.cond_split(c, entry)
+                tests = set()
+                for x, p in split:
+                    y = x.copy()
+                    y.flush()
+                    tests.add((tuple(sorted(set(y.conds[entry_conds:]), key=repr)), tuple(y.effects[mark:]), p))
+                tests, first = frozenset(tests), [x for x, p in split if p]
             for b in first:
                 for r in self.run([body], [b]):
                     if r.flow == 'continue':
@@ -1540,12 +1776,13 @@ class Runner:
                               'break' if r.flow == 'break' else ('return' if r.done else 'again'), r.ret))
             after = s0.copy()
             after.flush()
-            after.effects.append(('loop', 'do' if k == 'do' else 'while', canon(c) if c else None,
-                                  frozenset(sigs)))
+            after.effects.append(('loop', 'do' if k == 'do' else 'while', tests, frozenset(sigs)))
             bump(after)
+            for a in stored:
+                after.version[a] = after.version.get(a, 0) + 2
             for n in written:
                 if n in self.locals:
-                    after.env[n] = ('after', n, lid)
+                    self.write(('local', n), ('after', n, after.version['calls']), after)
             # paths that return inside the loop
             for sig in sigs:
                 if sig[2] == 'return':
@@ -1668,9 +1905,9 @@ def summary(body, types=(), facts=None):
 def summary_uncached(body, types=(), facts=None):
     toks = tokenize(body)
     stmts = normalise(parse_block(toks, set(types)), facts)
-    r = Runner(())
-    r.arrays = set()
+    r = Runner((), facts)
     try:
+        r.arrays = {n for n, own in _declared(stmts, []) if own}     # known before a loop's body is read
         states = r.run(stmts, [State()])
     except Fork:
         raise Unsupported('a forking expression inside a place')

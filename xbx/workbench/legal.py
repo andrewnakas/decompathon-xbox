@@ -65,7 +65,7 @@ def _close(toks, i):
 
 
 CAST_INNER = re.compile(r'^(?:(?:const|volatile|struct|class|unsigned|signed)\s+)*[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*'
-                        r'(?:\s+(?:const|long|int|short|char))*(?:\s*[\*&]\s*(?:const\b)?)*$')
+                        r'(?:\s+(?:const|long|int|short|char))*(?:\s*[\*&]\s*(?:const\b|volatile\b)?)*$')
 
 
 def _is_cast(toks, i, j, types=()):

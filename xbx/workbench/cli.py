@@ -770,7 +770,7 @@ def parser():
     q.add_argument('--ancestors', type=int, default=4, metavar='N',
                    help='also start from the N best variants of the function in the ledger (default 4)')
     q.add_argument('--fakematch', action='store_true',
-                   help='also keep steering variants (volatile, wrap blocks, alias temporaries, reads, noinline); '
+                   help='also make and keep steering variants (steering.py: one-pass loops, volatile reads, copies); '
                         'a result needs a // FAKEMATCH: note and a project that allows it')
     q = sub.add_parser('search-all')
     q.add_argument('--list', required=True, metavar='FILE',

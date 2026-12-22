@@ -18,7 +18,7 @@ as written if that changes its score, which it should not).
 Derived from the h2m workbench of the halo2-decompiled project (GPL-3.0-or-later).
 """
 import collections, difflib, itertools, os, random, re, time
-from . import classify, equiv, ledger, levers, metrics, mutators, scorer
+from . import classify, equiv, ledger, levers, metrics, mutators, scorer, steering
 
 SEARCH_TOOL_TIMEOUT = 30  # seconds one compiler run may take during a search (XBX_TOOL_TIMEOUT overrides)
 NEAR_CALLS_MIN = 4         # fewer differing instructions than this are next to some call in most functions
@@ -116,8 +116,9 @@ class Search:
         folders = [os.path.dirname(os.path.abspath(path))] + scorer.unit_dirs(self.project) + list(self.project.includes)
         self.cx = mutators.Ctx(addr, self.text0, seed, folders)
         # what equiv may know of the unit's types: arrays (memset/memcpy extents) and declared types (sign tests)
-        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0))
-        self.mutators = [m for m in mutators.ALL + (mutators.STEERING if mutators.FAKEMATCH else []) + levers.LEVERS if not only or m.__name__ in only]
+        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0), self.cx.refs)
+        known = mutators.ALL + (steering.STEERING if mutators.FAKEMATCH else []) + levers.LEVERS
+        self.mutators = [m for m in known if not only or m.__name__ in only]
         self.out = os.path.join(self.project.workdir(addr), 'search')
         os.makedirs(self.out, exist_ok=True)
         self.logf = open(os.path.join(self.out, 'log.txt'), 'a', encoding='utf-8')
@@ -338,7 +339,7 @@ class Search:
                         continue
                     keep.append((body, note))
                 self.rng.shuffle(keep)
-                if targets:     # candidates that change a line of a differing region are drawn first (pop takes the end)
+                if targets and m.__name__ not in steering.ANYWHERE:     # candidates that change a line of a differing region are drawn first (pop takes the end)
                     keep.sort(key=lambda bn: self.touches(lines, bn[0].split('\n'), targets))
                 if keep:
                     st.pending[m.__name__] = keep
