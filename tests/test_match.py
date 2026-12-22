@@ -464,6 +464,100 @@ def test_a_rider_needs_its_name_and_its_matched_unit(tmp_path):
     assert verdict(project, obj, unit_for(), strict=False).ok
 
 
+CTOR = '??0Thing@@QAE@XZ'
+
+
+def member_rider_case(tmp_path, retail_body=b'\x33\xc0\xc3', matched=True, comdat=1, name=CTOR, row=3, parents='00012000',
+                      callee_kind='func'):
+    """A caller of a constructor whose body is in the same object, and an exception-handling stub that is the
+    constructor's by the function table. The caller refers to the stub too, so it is placed before the rider."""
+    code = bytes.fromhex('e8 00000000 b8 00000000 c3')     # call constructor; mov eax, offset stub; ret
+    body, stub = bytes.fromhex('33 c0 c3'), bytes.fromhex('b8 01000000 c3')
+    project = new_project({FUNC: len(code), CALLEE: row, 0x11800: len(stub)})
+    project.rows[0x11800].update(kind='eh', parent=parents)
+    project.rows[CALLEE]['kind'] = callee_kind
+    project.matched_dir = str(tmp_path)
+    if matched:
+        (tmp_path / 'func_00012000.cpp').write_text('')
+    project.image.write(FUNC, code[:1] + struct.pack('<i', CALLEE - (FUNC + 5)) + b'\xb8' + struct.pack('<I', 0x11800) + b'\xc3')
+    project.image.write(CALLEE, retail_body)
+    project.image.write(0x11800, stub)
+    obj = coff.Coff(cofftool.build(
+        [dict(name='.text', data=code, flags=cofftool.TEXT, comdat=1,
+              relocs=[(1, name, coff.REL_REL32), (6, '__unwind$1', coff.REL_DIR32)]),
+         dict(name='.text', data=body, flags=cofftool.TEXT, comdat=comdat),
+         dict(name='.text$x', data=stub, flags=cofftool.TEXT)],
+        [dict(name=FUNC_NAME, section=1, type=cofftool.FUNCTION),
+         dict(name=name, section=2, type=cofftool.FUNCTION),
+         dict(name='__unwind$1', section=3, type=cofftool.FUNCTION, storage=coff.CLASS_STATIC)]))
+    return project, obj
+
+
+def sym_line(name=CTOR, addr=CALLEE):
+    return unit_for(f'/* sym: {name} = {addr:#010x} */')
+
+
+@pytest.mark.parametrize('name', [CTOR, '??1Thing@@UAE@XZ'])
+def test_a_constructor_or_destructor_rides_along(tmp_path, name):
+    project, obj = member_rider_case(tmp_path, name=name)
+    v = verdict(project, obj, sym_line(name))
+    assert v.ok, v.problems
+    assert v.riders == [CALLEE] and CALLEE not in v.covers
+    assert (name, CALLEE, 3, 'code') in v.placed
+
+
+def refused(project, obj, unit):
+    """The problems of a unit whose constructor is no rider: its stub stays a stranger's and its line unused."""
+    v = verdict(project, obj, unit)
+    assert not v.ok and v.riders == []
+    assert any('stub 0x11800 belongs to the function at 00012000' in p for p in v.problems)
+    return v.problems
+
+
+def test_a_constructor_rider_is_compared_in_full(tmp_path):
+    for k in range(3):
+        retail = bytearray(b'\x33\xc0\xc3')
+        retail[k] ^= 1
+        project, obj = member_rider_case(tmp_path, retail_body=bytes(retail))
+        v = verdict(project, obj, sym_line())
+        assert not v.ok and any(f'{CTOR} at 0x12000 differs from retail: 1 of 3 bytes, first at +{k:#x}' in p
+                                for p in v.problems)
+
+
+def test_a_constructor_rider_needs_its_own_address_in_the_sym_line(tmp_path):
+    project, obj = member_rider_case(tmp_path)
+    assert any('is not used by the object' in p for p in refused(project, obj, sym_line(addr=0x12010)))
+    refused(project, obj, unit_for())                      # and a line at all
+
+
+def test_a_constructor_rider_needs_a_matched_unit(tmp_path):
+    project, obj = member_rider_case(tmp_path, matched=False)
+    assert any('is not used by the object' in p for p in refused(project, obj, sym_line()))
+
+
+@pytest.mark.parametrize('comdat', [2, 3, 4, 6])
+def test_an_inline_copy_of_a_constructor_is_no_rider(tmp_path, comdat):
+    project, obj = member_rider_case(tmp_path, comdat=comdat)
+    assert any('is not used by the object' in p for p in refused(project, obj, sym_line()))
+
+
+def test_only_constructors_and_destructors_ride_by_a_sym_line(tmp_path):
+    for name in ('??4Thing@@QAEAAU0@ABU0@@Z', '??_GThing@@UAEPAXI@Z', '?reset@Thing@@QAEXXZ'):
+        project, obj = member_rider_case(tmp_path, name=name)
+        assert not verdict(project, obj, sym_line(name)).ok and verdict(project, obj, sym_line(name)).riders == []
+
+
+def test_a_constructor_rider_does_not_excuse_another_functions_stub(tmp_path):
+    project, obj = member_rider_case(tmp_path, parents='00010f00')
+    v = verdict(project, obj, sym_line())
+    assert not v.ok and any('belongs to the function at 00010f00' in p for p in v.problems)
+
+
+def test_a_constructor_rider_covers_exactly_one_row(tmp_path):
+    project, obj = member_rider_case(tmp_path, row=2)      # the body runs over the row it is placed on
+    assert not verdict(project, obj, sym_line()).ok and verdict(project, obj, sym_line()).riders == []
+
+
 def test_build_gate_accepts_fill_past_the_row_when_both_sides_are_padding():
     project = new_project()
     blob = CODE + b'\xcc\xcc\xcc'
