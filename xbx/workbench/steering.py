@@ -6,7 +6,7 @@ Enumerations like mutators.py's: fn(body, cx) -> [(new body, note, helpers)]. Wh
 meant to compile (types come from the declarations, a declaration stays in reach of its uses) and to do
 what the start does; equiv.py checks the second.
 """
-import re
+import itertools, re
 from . import permute_lib as permute
 from .levers import arrays_of
 from .mutators import Model, code, declaration, fresh, indent, mentions, unit, writes
@@ -233,6 +233,11 @@ WRITTEN = re.compile(r'\s*(?:(?:<<|>>|[-+*/%&|^])?=(?!=)|\+\+|--)')
 
 def volatile_views(line, body, cx):
     """(line with one place read through a volatile view of it, the place) for each scalar place it reads."""
+    return [(line[:a] + new + line[b:], line[a:b]) for a, b, new in views(line, body, cx)]
+
+
+def views(line, body, cx):
+    """(start, end, volatile view) of each scalar place a line reads."""
     c, out = code(line), []
     d = declaration(line)
     if d and (not d.group('init') or '&' in d.group('type')) or ARRAY.match(c):
@@ -250,7 +255,7 @@ def volatile_views(line, body, cx):
             continue
         t = t if t.endswith('*') else re.sub(r'^const\s+', '', t)
         view = f'*({permute._pointer(volatile_type(t))})&{place}'
-        out.append((line[:a] + (f'({view})' if goes_on else view) + line[b:], place))
+        out.append((a, b, f'({view})' if goes_on else view))
     return out
 
 
@@ -267,5 +272,111 @@ def volatile_read(body, cx):
     return _some(out, cx)
 
 
-STEERING = [alias_temp, volatile_local, one_pass_loop, volatile_read]
+def volatile_pair(body, cx):
+    """Two reads of one statement line go through volatile views, of two places or of one place read twice:
+    the operands of a sum are then loaded in the order written and none is shared."""
+    lines, out = body.split('\n'), []
+    own = {g.group(1) for g in (ARRAY.match(code(l)) for l in lines) if g}
+    for i, l in enumerate(lines):
+        vs = [v for v in views(l, body, cx) if l[v[0]:v[1]] not in own]
+        for (a, b, x), (c, d, y) in itertools.combinations(sorted(vs), 2):
+            if b <= c:
+                new = l[:a] + x + l[b:c] + y + l[d:]
+                out.append(('\n'.join(lines[:i] + [new] + lines[i + 1:]),
+                            f'volatile reads of {l[a:b]} and {l[c:d]} at line {i}'))
+    return _some(out, cx)
+
+
+def slot_copy(body, cx):
+    """A parameter loaded once, at entry, from its slot on the stack into a local that takes its place:
+    `T x_slot = *(T volatile *)&x;`."""
+    m, out = Model(body), []
+    ind = next((indent(l) for l in m.lines if code(l).strip()), '') or unit(body)
+    for x, t, at, _, _ in variables(m, cx):
+        if at >= 0 or 'volatile' in t or not mentions(body, x) or re.search(r'(?<!&)&\s*%s\b(?!\s*(?:\.|->|\[))' % re.escape(x), code(body)):
+            continue
+        t = t if t.endswith('*') else re.sub(r'^const\s+', '', t)
+        name = fresh(body, x + '_slot')
+        copy = f'{ind}{permute._decl(t, name)} = *({permute._pointer(volatile_type(t))})&{x};'
+        out.append(('\n'.join([m.lines[0], copy] + [_swap_name(l, x, name) for l in m.lines[1:]]),
+                    f'{x} loaded from its slot at entry'))
+    return _some(out, cx)
+
+
+def plain_read(body, cx):
+    """One read of a volatile local goes round its volatile, through its slot (`*(T *)&x`). A local that is
+    not volatile yet is made so in the same step."""
+    out = []
+    plain = [(b, n) for b, n, _ in volatile_local(body, cx)]
+    for start, note in [(body, '')] + plain:
+        made = note.split()[0] if note else None
+        for i, l in enumerate(start.split('\n')):
+            d = declaration(l)
+            if not d or 'volatile' not in d.group('type') or made and d.group('name') != made:
+                continue
+            x, t = d.group('name'), ' '.join(d.group('type').split())
+            if t.endswith('*') or not re.search(r'\*\s*volatile$|^[^*]*$', t):
+                continue                                # what it points to is volatile, not the local
+            t = re.sub(r'\s*\bvolatile\b\s*', ' ', t).strip()
+            if not scalar(t, cx):
+                continue
+            lines = start.split('\n')
+            for j, other in enumerate(lines):
+                c = code(other)
+                for g in _name(x).finditer(c):
+                    before, after = c[:g.start()].rstrip(), c[g.end():]
+                    if j == i and g.start() < d.end('name') or WRITTEN.match(after) or before.endswith(('++', '--')) \
+                            or before.endswith('&') and not before.endswith('&&') or re.search(r'\bsizeof\s*\($', before):
+                        continue
+                    view = f'*({permute._pointer(t)})&{x}'
+                    view = f'({view})' if re.match(r'\s*(?:->|\.|\[)', after) else view
+                    new = other[:g.start()] + view + other[g.end():]
+                    out.append(('\n'.join(lines[:j] + [new] + lines[j + 1:]),
+                                (note + ', ' if note else '') + f'plain read of {x} at line {j}'))
+    return _some(out, cx)
+
+
+COPY = re.compile(r'(\s*)([^=;]*[\w\]])\s*=\s*([^=;]*[\w\]])\s*;\s*$')
+PLACE = re.compile(r'[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*|\s*\[[^\[\]]*\])*$')
+
+
+def float_bits(body, cx):
+    """A float copied as its bit pattern, through integer registers: `*(int *)&a = *(int *)&b;`."""
+    lines, out = body.split('\n'), []
+    own = {g.group(1) for g in (ARRAY.match(code(l)) for l in lines) if g}
+
+    def is_float(e):
+        return bool(PLACE.match(e)) and e not in own and cx.etype(e, body) in ('float', 'const float')
+
+    for i, l in enumerate(lines):
+        c = code(l)
+        d, g = declaration(l), COPY.match(c)
+        new = None
+        if d and d.group('init') and ' '.join(d.group('type').split()) == 'float':
+            x, src = d.group('name'), d.group('init').strip().lstrip('=').strip().rstrip(';').strip()
+            if is_float(src) and x != src:
+                new = [f'{indent(l)}float {x};', f'{indent(l)}*(int *)&{x} = *(int *)&{src};']
+                p = i - 1
+                while p > 0 and not code(lines[p]).strip():
+                    p -= 1
+                if p > 0 and code(lines[p]).strip()[-1:] not in ('{', '}', ';'):
+                    new = None
+        elif not d and g and is_float(g.group(2)) and is_float(g.group(3)):
+            new = [f'{g.group(1)}*(int *)&{g.group(2)} = *(int *)&{g.group(3)};']
+        if new:
+            out.append(('\n'.join(lines[:i] + new + lines[i + 1:]), f'float copied as its bits at line {i}'))
+    return _some(out, cx)
+
+
+BITS_COPY = re.compile(r'\*\s*\(int \*\)\s*&[^;=]*=\s*\*\s*\(int \*\)\s*&')
+
+
+def unlisted(body, start):
+    """The forms a body has more of than the start that the project's fakematch rule does not list by name:
+    a match with one is to be reported before it goes in a PR."""
+    n = len(BITS_COPY.findall(code(body))) - len(BITS_COPY.findall(code(start)))
+    return ['a float copied through its bits'] if n > 0 else []
+
+
+STEERING = [alias_temp, volatile_local, one_pass_loop, volatile_read, volatile_pair, slot_copy, plain_read, float_bits]
 ANYWHERE = {'one_pass_loop'}        # drawn from the whole body, not first from the lines that differ

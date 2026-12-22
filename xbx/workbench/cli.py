@@ -711,7 +711,8 @@ def cmd_search_all(a):
     if tagged:
         lines += ['UNCHECKED: the equivalence check could not read the start, so only the text rules held the '
                   'candidates back: read the MATCH against the start. CONFLICT: it declares an address otherwise '
-                  'than a matched unit (xbx match --strict refuses it).', '']
+                  'than a matched unit (xbx match --strict refuses it). UNLISTED: it uses a steering form that '
+                  'is not on the owner\'s fakematch list by name: report it before opening a PR.', '']
     for r in results:
         lines.append(f"{r['addr']}  {r['start'] or '-':>36}  ->  {r['best'] or r['note']}"
                      + (f"   {show(r['file'])}" if r['file'] else '')

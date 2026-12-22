@@ -154,12 +154,15 @@ class Search:
     def tags(self, st):
         """Words after a MATCH that keep it from being taken as it is: UNCHECKED when the body differs
         from the start's and the equivalence check could not read the start (only the text rules held
-        the candidates back), CONFLICT when it declares an address otherwise than the tree."""
+        the candidates back), CONFLICT when it declares an address otherwise than the tree, UNLISTED when it
+        uses a steering form the fakematch rule does not name (steering.unlisted)."""
         out = []
         if st.v.get('match') and not self.checked and st.body != self.body0:
             out.append('UNCHECKED')
         if st.v.get('match') and self.conflicts and st is self.final:
             out.append('CONFLICT')
+        if st.v.get('match') and steering.unlisted(st.body, self.body0):
+            out.append('UNLISTED')
         return ''.join(' ' + t for t in out)
 
     def show(self, st):
@@ -474,6 +477,9 @@ class Search:
             self.log(f'   the declaration check failed ({type(e).__name__} {str(e)[:120]}): run xbx match --strict')
         for c in self.conflicts:
             self.log('   CONFLICT: ' + c)
+        for form in steering.unlisted(best.body, self.body0):
+            self.log(f'   UNLISTED: {form} is not on the owner\'s fakematch list by name: report this match to the '
+                     'coordinator before opening a PR')
         if not self.checked and best.body != self.body0:
             same, why = equiv.equivalent(self.body0, best.body, facts=self.facts, until=time.monotonic() + FINAL_SECONDS)
             if same is True:            # the start was only too slow to check every candidate against

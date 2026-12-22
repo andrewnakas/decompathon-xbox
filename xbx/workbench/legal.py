@@ -214,6 +214,11 @@ FILLS = ('memset', 'memcpy')
 FILL_TARGET = re.compile(r'\b(?:memset|memcpy)\s*\(\s*&?\s*([A-Za-z_][\w\s\.\->]*?)\s*(?:\[[^\]]*\]\s*)*,')
 
 
+# `(R (conv *)(T, ...))`: only a cast needs a function's type without a name, and a call through one
+# calls the function by a type it is not declared with
+FUNCTION_CAST = re.compile(r'\(\s*(?:__\w+\s+)?\*\s*\)\s*\(')
+
+
 def _effects(body):
     """(functions called, names stored to). memset and memcpy are not counted as calls but as stores
     to the place they fill: a loop over the same elements may take their place (equiv checks it)."""
@@ -268,8 +273,11 @@ FAKEMATCH_WORDS = ('inline assembly', 'naked', 'goto', 'static data')
 def legal(body, start, types=(), fakematch=False):
     """None, or why review would refuse this rewrite of the start. With
     fakematch, steering forms pass (the unit will carry a FAKEMATCH note);
-    assembly, naked functions and a dropped call or store are still refused."""
+    assembly, naked functions, a call through a function cast and a dropped
+    call or store are still refused."""
     c, c0 = _code(body), _code(start)
+    if len(FUNCTION_CAST.findall(c)) > len(FUNCTION_CAST.findall(c0)):
+        return 'a function called as another type'
     if fakematch:
         for what, pat in WORDS:
             if what in FAKEMATCH_WORDS and len(re.findall(pat, c, re.M)) > len(re.findall(pat, c0, re.M)):

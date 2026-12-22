@@ -1462,9 +1462,9 @@ class Runner:
         if k == 'asg':
             out = []
             seen = self.view(e[2])
-            if seen and seen[1] and e[1] == '=' and seen[0][0] == 'id' and seen[0][1] in self.locals:
-                for s1, rhs in self.values(e[3], s):      # a local written through its bits
-                    self.write(('local', seen[0][1]), reinterpret(seen[1][1], seen[1][0], rhs), s1)
+            if seen and seen[1] and e[1] == '=':          # a place written through its bits
+                for s1, rhs in self.values(e[3], s):
+                    self.write(self.lvalue(seen[0], s1), reinterpret(seen[1][1], seen[1][0], rhs), s1)
                     out.append((s1, rhs))
                 return out
             for s1, rhs in self.values(e[3], s):
