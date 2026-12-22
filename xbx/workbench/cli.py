@@ -41,7 +41,8 @@ def fmt(v):
     if v['match']:
         return 'MATCH'
     first = f"+{v['first']:#x}" if v['first'] >= 0 else '-'
-    return f"lock {v['lock']:4d}  dist {v['dist']:4d}  sem {v['sem']:3d}  frame {v['frame']:+d}  first {first}"
+    moved = f"  without moved jumps {v['jdist']}" if v.get('jdist') is not None and v['jdist'] < v['dist'] else ''
+    return f"lock {v['lock']:4d}  dist {v['dist']:4d}  sem {v['sem']:3d}  frame {v['frame']:+d}  first {first}{moved}"
 
 
 def why(v, indent='    '):
@@ -621,7 +622,7 @@ def cmd_search(a):
     only = set(a.only.split(',')) if a.only else None
     try:
         s = search.Search(known(a.addr), a.start, a.time_limit, a.beam, a.seed, only, also=a.also or (),
-                          ancestors=a.ancestors)
+                          ancestors=a.ancestors, pairs=a.pairs, stall=a.stall)
     except ValueError as e:
         sys.exit(f'error: {e}')
     best = s.run()
@@ -766,6 +767,10 @@ def parser():
     q.add_argument('--time-limit', type=float, default=1200, metavar='S', help='seconds (default 1200)')
     q.add_argument('--beam', type=int, default=6, metavar='N')
     q.add_argument('--seed', type=int, default=0)
+    q.add_argument('--pairs', type=float, metavar='P',
+                   help='share of candidates that get two mutations before they are scored (default 0.3)')
+    q.add_argument('--stall', type=int, metavar='N',
+                   help='candidates without a gain before starting again from varied states (default 400; 0 never)')
     q.add_argument('--only', help='comma-separated mutator names (workbench/mutators.py NAMES)')
     q.add_argument('--also', nargs='+', metavar='FILE', help='more starting points (other drafts of the same unit)')
     q.add_argument('--ancestors', type=int, default=4, metavar='N',

@@ -14,7 +14,7 @@ Context). body is the text between a function's braces.
 function_body(text, addr) finds that text in a unit: the body of the function
 named func_XXXXXXXX.
 """
-import os
+import functools, os
 import re
 
 NOT_NAMES = {'long', 'int', 'short', 'unsigned', 'signed', 'char', 'bool', 'const', 'void', 'static', 'sizeof',
@@ -160,6 +160,7 @@ def _sym_names(text, addr):
     return out
 
 
+@functools.lru_cache(maxsize=16)          # a search puts thousands of bodies into one text
 def function_span(text, addr):
     """Where a unit's text defines its function: the one named func_XXXXXXXX (addr in hex, eight
     digits, either case; any scope or qualification before it), else the constructor, destructor or

@@ -271,8 +271,10 @@ therefore in that brace style: carry the change into the unit by hand.
   its type, and a call that takes a local's address (or takes it by reference,
   by the unit's declarations) may write it. Reading a body has fixed bounds in
   time (5 s in a search) and in the nodes and size of its values: past them it
-  counts as not provable, never as equivalent. A start that is itself too slow
-  to read is searched unchecked, and a MATCH is then checked once with 60 s.
+  counts as not provable, never as equivalent. Where one check of the start
+  takes over 0.5 s, a candidate is checked only where it differs from the one
+  it is made from, and as a whole (60 s) when it scores better than all before
+  it or is the MATCH.
   A value put in a narrower place wraps (`short x = a + b;` is not `int x = a
   + b;`) unless its type or form shows that it fits; a float put in an integer
   loses its fraction; a loop is compared with what each pass leaves in the
@@ -293,6 +295,17 @@ therefore in that brace style: carry the change into the unit by hand.
 - Mutators start from priors taken from `xbx mine` over the jsrf-decomp
   ledgers (statement order, declaration moves, compare flips and operand
   swaps came with the most matches on their own).
+- With `--fakematch` the start, and each state that beats the ones before, is
+  first swept: every steering candidate that changes a line whose code differs
+  is scored (up to 400), and only then are candidates drawn at random.
+- `drop_parens`: `x = (a + b);` without the outer parentheses, which can change
+  the order of the operands (0xC8500).
+- `--pairs P` (0.3): that share of the candidates gets a second rewrite before
+  it is scored, for a match two steps away whose first step alone looks worse.
+- `--stall N` (400): after N candidates without a gain the search goes on from
+  a few states that score differently from each other, anywhere in the better
+  half of what it has seen, and after the next N from all of them again.
+- The rewrites of a state are made one mutator at a time, when drawn.
 - Candidates that change a line whose code differs are drawn first: a second
   compile with `/FAsc` gives each source line's offsets, and the differing
   regions of the aligned listings (code before any switch table) name the
@@ -309,8 +322,10 @@ therefore in that brace style: carry the change into the unit by hand.
   The mutators are weighted by the classes and observations of the starting
   diff and by how often each has improved its parent across every function in
   the ledger.
-- The beam keeps the N best bodies by (match, `cdist`, `csem`, `dist`, `sem`,
-  `lock`). `cdist` and `csem` are `dist` and `sem` over the code before the
+- The beam keeps the N best bodies by (match, `cdist`, `csem`, `jdist`, `dist`,
+  `sem`, `lock`). `jdist` is `cdist` without the jumps whose target is the same
+  instruction at another offset; the log gives it where it differs, since a long
+  function with a few bytes too many has a `dist` that is mostly such jumps. `cdist` and `csem` are `dist` and `sem` over the code before the
   first switch table: a jump table or byte map decodes as instructions
   (`jg ADDR`, `adc al, [eax]`) and its relocated entries differ until the
   function matches, which no rewrite of the body changes.
