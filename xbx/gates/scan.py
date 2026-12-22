@@ -1,7 +1,7 @@
 """scan: what a unit file may contain. Text only: needs no game file and no compiler.
 
 A unit is plain C++ that the original compiler could have been given. Refused:
-  - inline assembly in any spelling, __emit, naked functions
+  - inline assembly in any spelling (but see below), __emit, naked functions
   - every #pragma except pack; #line, #import, #using; token pasting (##),
     trigraphs and digraphs (ways to spell a refused word without writing it)
   - __declspec other than noreturn, novtable and align
@@ -18,7 +18,9 @@ A unit is plain C++ that the original compiler could have been given. Refused:
 Where the project's [rules] fakematch is on, a unit with a FAKEMATCH note that
 says why (`// FAKEMATCH: retail keeps the loop pad at 0x117100`) may keep the
 steering statements above, `#pragma auto_inline`, `__declspec(noinline)` and the
-flags in fakematch_cflags. Inline assembly, __emit and naked functions stay refused.
+flags in fakematch_cflags. __emit and naked functions stay refused, and so does inline assembly but for the
+functions xbx.toml lists in [rules.assembly]: a unit of one of those may write the instructions listed for it, each
+__asm with a FAKEMATCH note of its own right before it.
 Whether a number written in a unit is really an address is checked on the
 machine code, by the match gate.
 """
@@ -29,8 +31,9 @@ from .. import units
 from .common import Report
 
 UNIT_NAME = re.compile(r'^func_([0-9A-F]{8})\.cpp$')
+ASSEMBLY = 'inline assembly is not allowed: write C++'
 RULES = [
-    (re.compile(r'\b(?:__asm|_asm|__asm__|asm)\b'), 'inline assembly is not allowed: write C++'),
+    (re.compile(r'\b(?:__asm|_asm|__asm__|asm)\b'), ASSEMBLY),
     (re.compile(r'\b(?:__emit|_emit)\b'), '__emit is not allowed'),
     (re.compile(r'\bnaked\b'), 'naked functions are not allowed'),
     (re.compile(r'^[ \t]*#[ \t]*pragma\b(?![ \t]+(?:pack|auto_inline)\b)', re.M), '#pragma is not allowed (only #pragma pack)'),
@@ -132,6 +135,34 @@ def includes_of(text):
     return out
 
 
+ASM = re.compile(r'\b(?:__asm|_asm|__asm__|asm)\b')
+ASM_BLOCK = re.compile(r'\b__asm\b[ \t]*(?:\n\s*)?(?:\{([^{}]*)\}|([^\n{}]*))')
+INSTRUCTION = re.compile(r'(?:[A-Za-z_]\w*[ \t]*:(?!:)[ \t]*)?([A-Za-z_]\w*)(?![\w:])[^;:{}]*$')
+NOTED_ASM = re.compile(r'//[ \t]*FAKEMATCH:[^\n]*\n(?:[ \t]*//[^\n]*\n)*[ \t]*__asm\b')
+
+
+def scan_assembly(text, code, allowed):
+    """What is wrong with the inline assembly of a unit that may use the allowed instructions."""
+    problems = []
+    blocks = ASM_BLOCK.findall(code)
+    if len(blocks) != len(ASM.findall(code)):
+        problems.append('inline assembly must be written `__asm instruction` or `__asm { ... }`, one instruction a line')
+    if re.search(r'^[ \t]*#[ \t]*define\b', code, re.M):
+        problems.append('a unit with inline assembly may not define macros')
+    for block in blocks:
+        for line in (block[0] or block[1]).split('\n'):
+            line = line.strip()
+            if not line:
+                continue
+            m = INSTRUCTION.match(line)
+            if not m or m.group(1).lower() not in allowed:
+                problems.append(f'inline assembly `{line}`: this unit may only use {", ".join(sorted(allowed))} '
+                                '([rules.assembly] in xbx.toml)')
+    if len(NOTED_ASM.findall(text)) != len(blocks):
+        problems.append('each __asm needs a // FAKEMATCH: note of its own on the lines right before it')
+    return problems
+
+
 def scan_text(project, path, text, raw, tier):
     problems = []
     if any(b > 126 or (b < 32 and b not in (9, 10, 13)) for b in raw):
@@ -167,9 +198,13 @@ def scan_text(project, path, text, raw, tier):
         problems.append('a non-matching unit needs its /* fuzzy: NN.N */ line (`xbx match --write-fuzzy` writes it)')
 
     code = strip(text)
+    allowed = getattr(project, 'assembly', {}).get(unit.addr) if fake else None
     for rx, why in RULES:
         if rx.search(code) and not (fake and why in STEERING):
-            problems.append(why)
+            if why == ASSEMBLY and allowed:
+                problems += scan_assembly(text, code, allowed)
+            else:
+                problems.append(why)
     for m in DECLSPEC.finditer(code):
         if fake and m.group(1) in DECLSPEC_FAKEMATCH:
             continue

@@ -105,6 +105,12 @@ class Project:
         self.fakematch_cflags = list(comp.get('fakematch_cflags', []))
         # [rules] fakematch: a unit may keep code that steers the compiler when a FAKEMATCH note says why
         self.fakematch = bool(c.get('rules', {}).get('fakematch', False))
+        # [rules.assembly] "0x0015F0F0" = ["stmxcsr"]: the only functions whose unit may hold inline assembly, and
+        # the only instructions each may use there
+        self.assembly = {int(a, 16): {i.lower() for i in names}
+                         for a, names in c.get('rules', {}).get('assembly', {}).items()}
+        # [rules] jump_filler: functions whose `ret` an assembler's filler follows, a jmp over padding (pad.py)
+        self.jump_filler = {int(a, 16) for a in c.get('rules', {}).get('jump_filler', [])}
         self.includes = [self.path(p) for p in comp.get('includes', ['include'])]
         self.msvc = os.environ.get('XBX_MSVC') or self.path('toolchain/msvc')
         self.wineprefix = os.environ.get('XBX_WINEPREFIX') or self.path('toolchain/wineprefix')

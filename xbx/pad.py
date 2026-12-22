@@ -23,3 +23,37 @@ def is_padding(data):
         else:
             return False
     return True
+
+
+def is_jump_filler(data):
+    """True when data, which ends at a 16-byte boundary, is an assembler's filler: a short jmp to its end over nothing
+    but fill sequences and, at most, further short jmps to that same end."""
+    data = bytes(data)
+    if not 2 < len(data) <= MAX_GAP or data[0] != 0xEB:
+        return False
+    k = 0
+    while k < len(data):
+        if data[k] == 0xEB and k + 1 < len(data) and k + 2 + data[k + 1] == len(data):
+            k += 2
+            continue
+        fill = next((f for f in FILLS if data.startswith(f, k)), None)
+        if fill is None:
+            return False
+        k += len(fill)
+    return True
+
+
+def before_jump_filler(project, image, addr, size):
+    """The bytes of code of a function xbx.toml lists in [rules] jump_filler, when retail's code there ends in a `ret`
+    that an assembler's filler follows up to the next 16-byte boundary (is_jump_filler). The function's row (size
+    bytes) ends before the jmp or right after it. None for every other function, and when retail holds anything
+    else there: the whole row is then compared."""
+    if addr not in getattr(project, 'jump_filler', ()):
+        return None
+    for code in (size, size - 2):
+        if code < 1:
+            continue
+        end = addr + code
+        if image.read(end - 1, 1) == b'\xc3' and is_jump_filler(image.read(end, -end % 16)):
+            return code
+    return None

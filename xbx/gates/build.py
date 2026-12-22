@@ -12,7 +12,7 @@ before its own bytes are final.
 import struct
 
 from .. import coff, toolchain, units
-from ..pad import is_padding
+from ..pad import before_jump_filler, is_padding
 from .common import Report, tier_units, verdicts
 
 
@@ -90,11 +90,17 @@ def link(project, obj, unit, placement, discarded=()):
 def padded_tail(project, image, addr, base, blob):
     """The function's own piece equals retail through its row, and past the row both ours and retail's
     bytes are padding (our compiler's fill, retail's assembler `align` filler): the same rule as the
-    match gate's."""
+    match gate's. For a function listed in [rules] jump_filler the row counts up to its ret."""
     row = project.rows.get(addr)
-    if base != addr or row is None or row['_size'] >= len(blob):
+    if base != addr or row is None:
         return False
     size = row['_size']
+    code = before_jump_filler(project, image, addr, size)
+    if code is not None:
+        return code <= len(blob) and image.read(base, code) == blob[:code] and is_padding(blob[code:]) \
+            and base + len(blob) <= (base + code + 15) & ~15
+    if size >= len(blob):
+        return False
     retail = image.read(base, len(blob))
     return retail[:size] == blob[:size] and is_padding(blob[size:]) and is_padding(retail[size:])
 
@@ -123,7 +129,8 @@ def run(project):
             report.problem(unit.path, f'linked bytes differ from retail at {bad[0][0]:#x} ({bad[0][1]} bytes)')
             continue
         row = project.rows[addr]
-        if not any(base == addr and len(blob) >= row['_size'] for base, blob in pieces):
+        least = before_jump_filler(project, image, addr, row['_size']) or row['_size']
+        if not any(base == addr and len(blob) >= least for base, blob in pieces):
             report.problem(unit.path, 'its function does not cover its row of the function table')
             continue
         for base, blob in pieces:
