@@ -17,7 +17,7 @@ read is skipped, never guessed, and the compiler rejects what slips through
 Derived from the h2m workbench of the halo2-decompiled project (GPL-3.0-or-later).
 """
 import collections, functools, random, re
-from . import equiv, legal, local_mutations, permute_lib as permute
+from . import equiv, legal, local_mutations, permute_lib as permute, static_order
 
 KEYWORDS = permute.KEYWORDS | {'sizeof', 'static_cast', 'reinterpret_cast', 'const_cast'}
 JUMP = re.compile(r'^(return\b|continue\s*;|break\s*;|goto\b|throw\b)')
@@ -36,6 +36,9 @@ HELPERS = {
     'value': ('// a member read through a reference to it\n'
               'template <class T> static __forceinline T const &value_{va}(T const &member)\n'
               '{{\n\treturn member;\n}}\n'),
+    'address': ('// the address of a local, taken through a reference to it\n'
+                'template <class T> static __forceinline T *address_{va}(T &value)\n'
+                '{{\n\treturn &value;\n}}\n'),
 }
 
 
@@ -104,9 +107,18 @@ class Ctx:
             self._refs[name] = equiv.ref_params(self.context.text, name)
         return self._refs[name]
 
+    def parameters(self):
+        """name -> type of the function's own parameters."""
+        return {n: t for n, t in permute.declared_types('', self.context).items() if n != 'this'}
+
+    def facts(self, body, arrays):
+        """What equiv may know of the unit's types for rewrites of body."""
+        return equiv.Facts(arrays, lambda t: self.etype(t, body), self.refs, self.parameters(),
+                           lambda t, more: permute.expr_type(static_order.plain(t), {**self.types(body), **more}, self.context))
+
     def etype(self, expr, body):
         try:
-            t = permute.expr_type(expr, self.types(body), self.context)
+            t = permute.expr_type(static_order.plain(expr), self.types(body), self.context)
         except Exception:  # noqa: BLE001
             return None
         return None if t in (None, 'void') else t
@@ -607,6 +619,92 @@ def t2_byref(body, cx):
     return out
 
 
+ADDRESS = re.compile(r'(?<=[(,])(\s*)&\s*([A-Za-z_]\w*)(?=\s*[,)])')
+
+
+def t2_address(body, cx):
+    """T2: the address a call takes of a local goes through an inline helper: `f(&x)` -> `f(address_<va>(x))`."""
+    out = []
+    own = {d.group('name') for d in map(declaration, body.split('\n')) if d}
+    lines = body.split('\n')
+    for i, l in enumerate(lines):
+        sites = [g for g in ADDRESS.finditer(code(l)) if g.group(2) in own]
+        for some in [[g] for g in sites] + ([sites] if len(sites) > 1 else []):
+            new = l
+            for g in reversed(some):
+                new = new[:g.end(1)] + f'address_{cx.va:08x}({g.group(2)})' + new[g.end():]
+            out.append(('\n'.join(lines[:i] + [new] + lines[i + 1:]),
+                        f'address of {", ".join(g.group(2) for g in some)} through a helper at line {i}', ('address',)))
+    return out
+
+
+UPDATE = re.compile(r'^(?P<ind>\s*)(?P<name>[A-Za-z_]\w*)\s*(?P<op>[-+*/%&|^]|<<|>>)=(?!=)\s*(?P<rhs>[^;]+);\s*$')
+STEPPED = re.compile(r'^(?P<ind>\s*)(?:(?P<name>[A-Za-z_]\w*)\s*(?P<op>\+\+|--)|(?P<op2>\+\+|--)\s*(?P<name2>[A-Za-z_]\w*))\s*;\s*$')
+ASSIGN = re.compile(r'^(?P<ind>\s*)(?P<name>[A-Za-z_]\w*)\s*=(?!=)\s*(?P<rhs>[^;]+);\s*$')
+
+
+def _name_uses(name):
+    return re.compile(r'(?<![\w.])(?<!->)(?<!::)%s\b(?!\s*::)' % re.escape(name))
+
+
+def _renamed(line, old, new):
+    for g in reversed(list(_name_uses(old).finditer(code(line)))):
+        line = line[:g.start()] + new + line[g.end():]
+    return line
+
+
+def update_to_local(body, cx):
+    """An in-place update of a local or parameter becomes a new local (`x -= y;` -> `T next = x - y;`), read in
+    its place in the rest of the block. equiv refuses the ones something behind the block still reads."""
+    m, out = Model(body), []
+    for i, l in enumerate(m.lines):
+        g = UPDATE.match(code(l)) or STEPPED.match(code(l)) or ASSIGN.match(code(l))
+        if not g or not m.starts_statement(i):
+            continue
+        kind = g.groupdict()
+        x = kind['name'] or kind['name2']
+        t = cx.etype(x, body)
+        end = m.close[m.opener[i]]
+        if not t or t.endswith(('&', ']')) or not permute._scalar(t.replace('volatile', '').strip(), cx.context) \
+                or not mentions(m.text(i + 1, end - 1) if i + 1 < end else '', x):
+            continue
+        op = kind.get('op') or kind.get('op2') or ''
+        rhs = '1' if op in ('++', '--') else kind['rhs'].strip()
+        if op and op not in ('++', '--') and re.search(r'[-+*/%&|^<>=?]', re.sub(r'->', '', rhs)):
+            rhs = f'({rhs})'
+        value = f'{x} {op[0] if op in ("++", "--") else op} {rhs}' if op else rhs
+        t = re.sub(r'^const\s+(?!.*\*)|\s*\bvolatile\b', '', t).strip()
+        name = fresh(body, 'next' + x[:1].upper() + x[1:])
+        new = m.lines[:i] + [f'{g.group("ind")}{decl_text(t, name)} = {value};'] \
+            + [_renamed(y, x, name) for y in m.lines[i + 1:end]] + m.lines[end:]
+        out.append(('\n'.join(new), f'{x} updated into a new local {name} at line {i}', ()))
+    return out
+
+
+def local_to_update(body, cx):
+    """The other way: a local whose first value is made from another (`T y = x - z;`) takes that one's place:
+    `x -= z;`, or `x = ...;`, and x is read for y. equiv refuses it while the old x is still read."""
+    m, out = Model(body), []
+    for i, l in enumerate(m.lines):
+        d = declaration(l)
+        if not d or not d.group('init') or not m.starts_statement(i) or d.group('init').startswith('('):
+            continue
+        y, value = d.group('name'), d.group('init').strip().lstrip('=').strip().rstrip(';').strip()
+        t = ' '.join(d.group('type').split())
+        end = m.close[m.opener[i]]
+        for x in dict.fromkeys(re.findall(r'(?<![\w.>:])[A-Za-z_]\w*(?!\w|\s*(?:\(|::))', code(value))):
+            if x == y or x == 'this' or cx.etype(x, body) != t or not permute._scalar(t, cx.context):
+                continue
+            forms = [f'{x} = {value};']
+            g = re.match(r'%s\s*([-+*/%%&|^]|<<|>>)\s*(.+)$' % re.escape(x), value)
+            if g and (re.fullmatch(r'\(.*\)|[\w.>\[\]-]+', g.group(2)) is not None):
+                forms.append(f'{x} {g.group(1)}= {g.group(2)};')
+            for form in forms:
+                new = m.lines[:i] + [indent(l) + form] + [_renamed(z, y, x) for z in m.lines[i + 1:end]] + m.lines[end:]
+                out.append(('\n'.join(new), f'{y} kept in {x} at line {i}', ()))
+    return out
+
+
 def t11_constref(body, cx):
     """T11: `T const *const &x = obj->ptr;` at each slot; the pointer member read
     through it in the rest of the block."""
@@ -1042,7 +1140,7 @@ def sampled(fn, samples=6):
     return run
 
 
-ENUMERATED = [t1_inplace, t2_byref, t4_decl_move, t4_arg_local, t4_member_local, t5_tail_dup, t7_base,
+ENUMERATED = [t1_inplace, t2_byref, t2_address, update_to_local, local_to_update, static_order.static_order, t4_decl_move, t4_arg_local, t4_member_local, t5_tail_dup, t7_base,
               t9_width, t11_constref, t11_member_alias, sse_splat, loop_forms, loop_cursor]
 # bare blocks and redundant parentheses are refused by review (legal.py): not sampled
 BANNED = {'mut_wrap_block', 'mut_parenthesise'}
@@ -1075,11 +1173,11 @@ HINT_WEIGHTS = {'inplace': dict(t1_inplace=5),
 FAKEMATCH = False
 
 
-def policy(body, start_body):
+def policy(body, start_body, parameters=()):
     """(rejected reason or None, flags) of a candidate body."""
     c = '\n'.join(code(l) for l in body.split('\n'))
     if FAKEMATCH:
-        why = legal.legal(body, start_body, fakematch=True)
+        why = legal.legal(body, start_body, fakematch=True, parameters=parameters)
         return (why, []) if why else (None, ['fakematch'])
     if re.search(r'\bvolatile\b', c):
         return 'volatile', []
@@ -1097,7 +1195,7 @@ def policy(body, start_body):
     unused = unused_locals(body) - unused_locals(start_body)
     if unused:
         return 'unused local ' + ','.join(sorted(unused)), []
-    why = legal.legal(body, start_body)
+    why = legal.legal(body, start_body, parameters=parameters)
     if why:
         return why, []
     flags = []

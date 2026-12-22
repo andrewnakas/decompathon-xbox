@@ -141,6 +141,7 @@ def test_a_match_the_equivalence_check_could_not_read_is_unchecked(bench, monkey
         if body == bench.start:
             raise search.equiv.Unsupported("trailing ['new', '(', '0x6c']")
         return real(body, types, facts, until)
+    monkeypatch.setattr(search.equiv, 'local_change', lambda *args, **how: False)
     monkeypatch.setattr(search.equiv, 'summary', summary)
     lines = []
     s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
@@ -254,6 +255,7 @@ def test_the_time_limit_is_checked_between_the_candidates_of_a_round(bench, cloc
         clock[0] += 30
         return real(a, b, **how)
     monkeypatch.setattr(search.equiv, 'equivalent', equivalent)
+    monkeypatch.setattr(search.equiv, 'local_change', lambda *args, **how: False)
     s = search.Search(ADDR, seconds=100, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'},
                       log=lambda l: None)
     s.run()
@@ -392,7 +394,7 @@ def test_a_start_too_slow_to_check_is_searched_unchecked_and_its_match_is_checke
     lines = []
     s = search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref', 't11_constref'}, log=lines.append)
     best = s.run()
-    assert best.v['match'] == 1 and s.checked
+    assert best.v['match'] == 1 and not s.checked and hash(best.body) in s.proven
     assert any('cannot read the start (OutOfTime' in l for l in lines)
     assert any('-> best MATCH in' in l for l in lines)
 

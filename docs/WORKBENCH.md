@@ -43,6 +43,7 @@ one variant at a time; one compile takes a second or two and little memory.
 | `xbx/workbench/classify.py` | diagnosis: difference classes, register map, observations, side-by-side |
 | `xbx/workbench/corpus.py` | index of the retail code of every matched function |
 | `xbx/workbench/mutators.py`, `local_mutations.py`, `permute_lib.py` | source rewrites of a function body: the techniques below as enumerations, and random-sampled mutations |
+| `xbx/workbench/static_order.py` | the parameter order of a static function, changed with its calls |
 | `xbx/workbench/levers.py` | rewrites taken from the levers the jsrf-decomp lanes found by hand |
 | `xbx/workbench/legal.py` | what review accepts: refuses a candidate that adds a banned form |
 | `xbx/workbench/steering.py` | the mutators `--fakematch` adds: one-pass loops, volatile reads and locals, copies |
@@ -189,6 +190,13 @@ therefore in that brace style: carry the change into the unit by hand.
   `tail_into_arms`, `tail_out_of_arms`, `mask_split`, `case_order`, `unroll`,
   `post_increment`, `signedness`, `decl_order`, `if_to_switch`, and the
   hand levers below). `--only` restricts the search to the mutators named.
+- Three more plain rewrites: `update_to_local` and `local_to_update`
+  (`x -= y;` <-> `T next = x - y;` with x read as next from there on),
+  `t2_address` (the address a call takes of a local, through an inline
+  helper), and `static_order` (the parameters of a static function the unit
+  defines, in another order there and at every call; only for one called from
+  this body alone). In the log such a call carries the order in its name,
+  `f__o10(b, a)`; the files written have the plain name.
 - The hand levers the jsrf-decomp lanes found, each both ways and each read
   by `equiv.py`:
   - `zero_fill`: a zeroing `for` over an array <-> `memset(a, 0, sizeof(a))`
@@ -265,6 +273,15 @@ therefore in that brace style: carry the change into the unit by hand.
   time (5 s in a search) and in the nodes and size of its values: past them it
   counts as not provable, never as equivalent. A start that is itself too slow
   to read is searched unchecked, and a MATCH is then checked once with 60 s.
+  A value put in a narrower place wraps (`short x = a + b;` is not `int x = a
+  + b;`) unless its type or form shows that it fits; a float put in an integer
+  loses its fraction; a loop is compared with what each pass leaves in the
+  locals the next one reads.
+  `a != b` and `a == b` are one test, a cast to the type a place has is
+  nothing, and `x & 1 || x & 2` is `x & 3`.
+  In a search a candidate is first compared with the proven body it was made
+  from: when the one run of statements that differs does the same from any
+  state (`equiv.local_change`), the rest of the function is not read at all.
   A body it cannot read is not checked: the log says so at the
   start, and a MATCH whose body differs from the start's is then reported as
   `MATCH UNCHECKED` (in the `== done` line, the written file's line and

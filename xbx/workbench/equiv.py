@@ -37,7 +37,8 @@ types of the unit) a whole-array sizeof is resolved, and in a condition
 equivalent(a, b) -> (True | False | None, why): None when either body uses
 something the reader does not handle (goto, labels, inline asm, ...).
 """
-import functools, hashlib, itertools, random, re, time
+import collections, functools, hashlib, itertools, random, re, time
+from . import static_order
 
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9a-fA-F]+[uUlL]*|\d+\.\d*(?:[eE][-+]?\d+)?[fFlL]?'
                    r'|\.\d+(?:[eE][-+]?\d+)?[fFlL]?|\d+(?:[eE][-+]?\d+)?[uUlLfF]*|[A-Za-z_]\w*|->|\+\+|--|<<=|>>=|<<|>>'
@@ -366,6 +367,9 @@ class Parser:
                         self.take()
                         args.append(self.assign())
                 self.take(')')
+                if a[0] == 'id' and len(args) == 1 and re.fullmatch(r'address_[0-9a-fA-F]{8}', a[1]):
+                    a = ('un', '&', args[0])                        # the workbench's own helper (mutators.HELPERS)
+                    continue
                 a = ('call', a, tuple(args))
             elif x == '[':
                 self.take()
@@ -598,6 +602,11 @@ FOUR_BYTES = {'int': 'int', 'long': 'int', 'signed int': 'int', 'signed long': '
               'unsigned long int': 'unsigned', 'float': 'float'}
 
 
+RANGES = {'bool': (0, 1), 'char': (-128, 127), 'signed char': (-128, 127), 'unsigned char': (0, 255),
+          'short': (-32768, 32767), 'signed short': (-32768, 32767), 'short int': (-32768, 32767),
+          'unsigned short': (0, 65535), 'unsigned short int': (0, 65535)}
+
+
 def _kind(t):
     """Two types with one kind hold the same value in the same bits."""
     return FOUR_BYTES.get(t, t)
@@ -638,9 +647,13 @@ class Facts:
     """What the equivalence check may know beyond the body, for the forms whose meaning depends on
     types: arrays (name -> (element type, dims), dims[k] None when not a literal; from array_table)
     etype(text) -> the declared type of an expression, or None, and refs(name) -> the positions of the
-    parameters a function takes by reference and may write (ref_params). Compared by identity."""
+    parameters a function takes by reference and may write (ref_params), parameters: the function's own, with their types (a store to
+    one is seen by nobody else), typed(text, {name: type}) -> etype with the locals of these types, for the
+    ones a candidate adds. Compared by identity."""
 
-    def __init__(self, arrays=None, etype=None, refs=None):
+    def __init__(self, arrays=None, etype=None, refs=None, parameters=None, typed=None):
+        self._typed = typed
+        self.parameters = {n: plain_type(t) for n, t in (parameters or {}).items()}
         self.arrays = dict(arrays or {})
         self._etype = etype
         self.refs = refs or (lambda name: ())
@@ -658,6 +671,20 @@ class Facts:
             except Exception:  # noqa: BLE001
                 self._types[t] = None
         r = self._types[t]
+        return ' '.join(r.split()) if isinstance(r, str) else None
+
+    def etype_with(self, tree, types):
+        """etype of an expression that names locals of the given types."""
+        t = text_of(tree) if self._typed else None
+        if t is None:
+            return None
+        key = (t, tuple(sorted((n, types[n]) for n in _ids(tree, set()) if n in types)))
+        if key not in self._types:
+            try:
+                self._types[key] = self._typed(t, dict(key[1]))
+            except Exception:  # noqa: BLE001
+                self._types[key] = None
+        r = self._types[key]
         return ' '.join(r.split()) if isinstance(r, str) else None
 
     def entry(self, tree):
@@ -1171,9 +1198,11 @@ def truth(c):
         elif c[0] == 'bin' and c[1] in ('!=', '==') and c[3] in (('num', 0), ('flt', 0.0, 'f'), ('flt', 0.0, 'd'), ('id', 'NULL')):
             pol = pol if c[1] == '!=' else not pol
             c = c[2]
-        elif c[0] == 'bin' and c[1] in ('!=', '==') and c[2] in (('num', 0), ('id', 'NULL')):
+        elif c[0] == 'bin' and c[1] in ('!=', '==') and c[2] in (('num', 0), ('flt', 0.0, 'f'), ('flt', 0.0, 'd'), ('id', 'NULL')):
             pol = pol if c[1] == '!=' else not pol
             c = c[3]
+        elif c[0] == 'bin' and c[1] == '!=':
+            c, pol = ('bin', '==', c[2], c[3]), not pol
         elif c[0] == 'bin' and c[1] == '>=':
             c, pol = ('bin', '<', c[2], c[3]), not pol
         elif c[0] == 'bin' and c[1] == '<=':
@@ -1248,9 +1277,12 @@ class Runner:
     def __init__(self, locals_, facts=None):
         self.locals = set(locals_)
         self.facts = facts
-        self.types = {}           # local name -> its declared type (plain_type)
+        self.types = dict(facts.parameters) if facts else {}      # local name -> its declared type (plain_type)
         self.paths = 0
         self.arrays = set()
+        self.depth = 0            # loops around the statement being run: one loop's variable is not another's
+        self.keep = frozenset()   # names that code after the statements run still reads (local_change)
+        self.typed = {}           # order_key of a value read from memory or given by a call -> its type
 
     def type_of(self, e):
         """The declared type of a place, or None: a local's from this body, anything else from Facts."""
@@ -1259,7 +1291,71 @@ class Runner:
         if e[0] == 'id' and self.facts and e[1] in self.facts.arrays:
             return None
         t = self.facts.etype(e) if self.facts else None
+        if t is None and self.facts and self.types:
+            t = self.facts.etype_with(e, self.types)
         return plain_type(t) if t else None
+
+    def typed_read(self, e, lv, s):
+        """read(lv), with the type of the place e kept for a value nothing of this body made."""
+        v = self.read(lv, s)
+        t = self.type_of(e)
+        if t is None or v[0] == 'uninit':
+            return v
+        if v[0] in ('read', 'out', 'loopvar', 'after', 'part', 'local?') and self.typed.setdefault(order_key(v), t) == t:
+            return v
+        return self.converted(t, v)             # stored through a place whose type did not show
+
+    def bounds(self, v):
+        """(least, greatest) of a value known to be a narrow integer, or None."""
+        if v[0] == 'num':
+            return v[1], v[1]
+        if v[0] == 'cast' and v[1] in RANGES:
+            return RANGES[v[1]]
+        if v[0] == 'un' and v[1] == '!' or v[0] == 'bin' and v[1] in ('<', '<=', '==', '!=', '&&', '||'):
+            return 0, 1
+        if v[0] == 'bin' and v[1] == '&':
+            masks = [x[1] for x in v[2:] if x[0] == 'num' and x[1] >= 0]
+            if masks:
+                return 0, min(masks)
+        return RANGES.get(self.typed.get(order_key(v)))
+
+    def is_float(self, v):
+        if v[0] == 'flt' or v[0] == 'cast' and plain_type(v[1]) in ('float', 'double'):
+            return True
+        if v[0] == 'bin' and v[1] in ('+', '-', '*', '/'):
+            return self.is_float(v[2]) or self.is_float(v[3])
+        if v[0] == 'un' and v[1] == '-':
+            return self.is_float(v[2])
+        return self.typed.get(order_key(v)) in ('float', 'double')
+
+    def converted(self, t, v):
+        """v as a place of type t keeps it: a narrow integer wraps, a negative one becomes large in an unsigned
+        place, a float loses its fraction in an integer. v itself when it is known to fit."""
+        if t in RANGES:
+            low, high = RANGES[t]
+            known = self.bounds(v)
+            return v if known and low <= known[0] and known[1] <= high else canon(('cast', t, v))
+        if t in FOUR_BYTES and t != 'float':
+            if self.is_float(v):
+                return canon(('cast', t, v))
+            if FOUR_BYTES[t] == 'unsigned' and v[0] != 'num':
+                known = self.bounds(v)
+                if known and known[0] < 0:
+                    return ('cast', 'unsigned', v)
+        return v
+
+    def binary(self, op, a, b):
+        if op == '&':
+            a, b = self.masked(a, b), self.masked(b, a)
+        return canon(('bin', op, a, b))
+
+    def masked(self, v, mask):
+        """v & mask reads the low bits alone when mask keeps no other: a wrap of v to a type that holds them all
+        does not show."""
+        while v[0] == 'cast' and v[1] in RANGES and v[1] != 'bool' and mask[0] == 'num' \
+                and 0 <= mask[1] <= (0xff if 'char' in v[1] else 0xffff) and not self.is_float(v[2]):
+            v = v[2]
+        return v
 
     def view(self, e):
         """(place, None) when e is `*&place` or `*(T *)&place` with T the place's own type (const and
@@ -1368,8 +1464,8 @@ class Runner:
             if e[1] in self.arrays and e[1] in self.locals:
                 return [(s, ('addr', ('local', e[1])))]          # an array's name is its address
             if e[1] in self.locals:
-                return [(s, self.read(('local', e[1]), s))]
-            return [(s, self.read(('mem', ('id', e[1])), s))]      # a member or global: a pending store first
+                return [(s, self.typed_read(e, ('local', e[1]), s))]
+            return [(s, self.typed_read(e, ('mem', ('id', e[1])), s))]      # a member or global: a pending store first
         if k == 'un' and e[1] == '*':
             seen = self.view(e)
             if seen and seen[1] is None:
@@ -1384,7 +1480,7 @@ class Runner:
                     out.append((s2, ('field', self.value(e[1], s2), e[2])))    # a member of a returned struct
                     continue
                 lv = self.lvalue(e, s2)
-                out.append((s2, self.read(lv, s2)))
+                out.append((s2, self.typed_read(e, lv, s2)))
             return out
         if k == 'un' and e[1] == '&':
             lv = self.lvalue(e[2], s)
@@ -1395,6 +1491,10 @@ class Runner:
             own = self.type_of(e[2][2])                     # (T *)&place, T the place's own type: its address
             if own and _kind(plain_type(e[1])[:-1].rstrip()) == _kind(own):
                 return self.values(e[2], s)
+        if k == 'cast' and e[2][0] in ('id', 'mem', 'idx') and plain_type(e[1]) == self.type_of(e[2]):
+            return self.values(e[2], s)                     # a place read as the type it has
+        if k == 'cast' and plain_type(e[1]) in RANGES:
+            return [(s2, self.converted(plain_type(e[1]), v)) for s2, v in self.values(e[2], s)]
         if k == 'cast':
             return [(s2, canon(('cast', e[1], v))) for s2, v in self.values(e[2], s)]
         if k == 'bin' and e[1] in ('&&', '||'):
@@ -1415,7 +1515,7 @@ class Runner:
             out = []
             for s1, a in self.values(e[2], s):
                 for s2, b in self.values(e[3], s1):
-                    out.append((s2, canon(('bin', e[1], a, b))))
+                    out.append((s2, self.binary(e[1], a, b)))
             return out
         if k == 'cond':
             out = []
@@ -1429,6 +1529,13 @@ class Runner:
                 out += self.values(e[3], f)
             self._count(len(out))
             return out
+        order = None
+        if k == 'call' and e[1][0] == 'id' and '__o' in e[1][1]:       # static_order: the place each argument has
+            name, order = static_order.split_name(e[1][1])
+            if order and sorted(order) != list(range(len(e[2]))):
+                raise Unsupported('order of a static function')
+            if order:
+                e = ('call', ('id', name), tuple(e[2][order.index(n)] for n in range(len(order))))
         if k == 'call' and e[1][0] == 'id' and re.fullmatch(r'(?:element|value)_[0-9a-fA-F]{8}', e[1][1]):
             # the workbench's own reference helpers (mutators.HELPERS): an element, a member
             if e[1][1].startswith('element') and len(e[2]) == 2:
@@ -1440,16 +1547,17 @@ class Runner:
             for s1, f in self._callee(e[1], s):
                 # arguments last to first, as cl evaluates and pushes them (C++ leaves the order open), so a
                 # call nested in a later argument runs before an earlier argument's read, as in the code
-                args_states = [(s1, [])]
+                args_states = [(s1, {})]
                 refs = self.by_reference(e)
-                for n in range(len(e[2]) - 1, -1, -1):
+                for n in reversed(order or range(len(e[2]))):
                     a = refs.get(n, e[2][n])
                     nxt = []
                     for s2, done in args_states:
                         for s3, v in self.values(a, s2):
-                            nxt.append((s3, [v] + done))
+                            nxt.append((s3, {**done, n: v}))
                     args_states = nxt
                 for s2, args in args_states:
+                    args = [args[n] for n in range(len(args))]
                     order_key(tuple(args))
                     s2.flush()
                     given = self.given((f, tuple(args)), s2)
@@ -1464,6 +1572,7 @@ class Runner:
             seen = self.view(e[2])
             if seen and seen[1] and e[1] == '=':          # a place written through its bits
                 for s1, rhs in self.values(e[3], s):
+                    rhs = self.converted(seen[1][0], rhs)
                     self.write(self.lvalue(seen[0], s1), reinterpret(seen[1][1], seen[1][0], rhs), s1)
                     out.append((s1, rhs))
                 return out
@@ -1471,14 +1580,15 @@ class Runner:
                 lv = self.lvalue(e[2], s1)
                 if e[1] != '=':
                     old = self.read(lv, s1)
-                    rhs = canon(('bin', e[1][:-1], old, rhs))
+                    rhs = self.binary(e[1][:-1], old, rhs)
+                rhs = self.converted(self.type_of(e[2]), rhs)
                 self.write(lv, rhs, s1)
                 out.append((s1, rhs))
             return out
         if k in ('pre', 'post'):
             lv = self.lvalue(e[2], s)
             old = self.read(lv, s)
-            new = canon(('bin', '+' if e[1] == '++' else '-', old, ('num', 1)))
+            new = self.converted(self.type_of(e[2]), canon(('bin', '+' if e[1] == '++' else '-', old, ('num', 1))))
             self.write(lv, new, s)
             return [(s, new if k == 'pre' else old)]
         if k == 'new':
@@ -1573,6 +1683,9 @@ class Runner:
         declared = [n for st in stmts if st and st[0] == 'decl' for n, _, _ in st[1]]
         later = []
         if declared:
+            kept = _pointed_at(stmts, set())          # a pointer to it may outlive its name
+            declared = [n for n in declared if n not in kept]
+        if declared:
             acc = set()
             for st in reversed(stmts):
                 later.append(frozenset(acc))
@@ -1588,7 +1701,7 @@ class Runner:
             for s in live:
                 nxt += self.stmt(st, s)
             if declared:
-                dead = [n for n in declared if n not in later[k]]
+                dead = [n for n in declared if n not in later[k] and n not in self.keep]
                 for s in nxt:
                     for key in [x for x in s.env if x in dead or re.match(r'([A-Za-z_]\w*)', x).group(1) in dead]:
                         del s.env[key]
@@ -1654,6 +1767,7 @@ class Runner:
                         nxt.append(s1)
                     else:
                         for s2, v in self.values(init, s1):
+                            v = self.converted(kind, v)
                             order_key(v)
                             s2.env[name] = v
                             nxt.append(s2)
@@ -1735,9 +1849,12 @@ class Runner:
     def assigned(self, st, acc):
         """Locals and memory places a statement may write (for the havoc after a loop)."""
         if isinstance(st, tuple):
+            seen = self.view(st) if st[:2] == ('un', '*') else None
+            if seen:                                # `*(T volatile *)&x` reads x, it gives its address to nobody
+                return self.assigned(seen[0], acc)
             if st and st[0] == 'asg' or st and st[0] in ('pre', 'post'):
-                tgt = st[2]
-                root = tgt
+                seen = self.view(st[2])
+                root = seen[0] if seen else st[2]
                 while root[0] in ('mem', 'idx', 'cast') and not (root[0] == 'mem' and root[3]):
                     root = root[1] if root[0] != 'cast' else root[2]
                 if root[0] == 'id':
@@ -1772,7 +1889,8 @@ class Runner:
         if not isinstance(st, tuple):
             return acc
         if st and (st[0] == 'asg' or st[0] in ('pre', 'post')):
-            tgt = st[2]
+            seen = self.view(st[2])
+            tgt = seen[0] if seen else st[2]
             while tgt[0] == 'cast':
                 tgt = tgt[2]
             root = tgt
@@ -1837,13 +1955,14 @@ class Runner:
             entry = s0.copy()
             for n in written:
                 if n in self.locals:
-                    self.write(('local', n), ('loopvar', n), entry)
+                    self.write(('local', n), ('loopvar', n, self.depth), entry)
             for a in stored:              # and so is memory of the classes it stores to
                 entry.version[a] = entry.version.get(a, 0) + 1
+            self.depth += 1
             entry.flush()
             mark = len(entry.effects)
             entry_conds = len(entry.conds)
-            sigs = set()
+            sigs, ends = set(), []
             first, tests = [entry], None
             if k != 'do':
                 # the test by its values, not its text: a renamed or copied local in it is the same test
@@ -1863,21 +1982,32 @@ class Runner:
                     if not r.done and not r.flow and k == 'do':
                         for x, p in self.cond_split(c, r):
                             x.flush()
-                            sigs.add((tuple(sorted(set(x.conds[entry_conds:]), key=order_key)), tuple(x.effects[mark:]),
-                                      'exit' if not p else 'again', x.ret))
+                            sig = (tuple(sorted(set(x.conds[entry_conds:]), key=order_key)), tuple(x.effects[mark:]),
+                                   'exit' if not p else 'again', x.ret)
+                            sigs.add(sig)
+                            ends.append((sig, dict(x.env)))
                         continue
                     r.flush()
-                    sigs.add((tuple(sorted(set(r.conds[entry_conds:]), key=order_key)), tuple(r.effects[mark:]),
-                              'break' if r.flow == 'break' else ('return' if r.done else 'again'), r.ret))
+                    sig = (tuple(sorted(set(r.conds[entry_conds:]), key=order_key)), tuple(r.effects[mark:]),
+                           'break' if r.flow == 'break' else ('return' if r.done else 'again'), r.ret)
+                    sigs.add(sig)
+                    if not r.done:
+                        ends.append((sig, dict(r.env)))
             after = s0.copy()
             after.flush()
-            after.effects.append(('loop', 'do' if k == 'do' else 'while', tests, frozenset(sigs)))
+            self.depth -= 1
+            # what the loop starts with in each local it writes, and what each of its paths leaves there
+            steps = {n: (self.read(('local', n), s0), frozenset((order_key(sig), env[n]) for sig, env in ends if n in env))
+                     for n in written if n in self.locals}
+            carried = self.carried(('loop', tests, frozenset(sigs)), steps, self.depth)
+            after.effects.append(('loop', 'do' if k == 'do' else 'while', tests, frozenset(sigs), carried))
             bump(after)
             for a in stored:
                 after.version[a] = after.version.get(a, 0) + 2
             for n in written:
                 if n in self.locals:
-                    self.write(('local', n), ('after', n, after.version['calls']), after)
+                    self.write(('local', n), _order.same(('after', n, after.version['calls'],
+                                                          self.carried(('loopvar', n, self.depth), steps, self.depth))), after)
             # paths that return inside the loop
             for sig in sigs:
                 if sig[2] == 'return':
@@ -1887,6 +2017,26 @@ class Runner:
                     out.append(r)
             out.append(after)
         return out
+
+    @staticmethod
+    def carried(v, steps, depth):
+        """What one pass leaves in each local whose value from the pass before v depends on: a loop that starts
+        or steps its variable another way is another loop."""
+        names, todo, seen = set(), [v], set()
+        while todo:
+            x = todo.pop()
+            if isinstance(x, frozenset):
+                todo += x
+            elif isinstance(x, tuple) and id(x) not in seen:
+                seen.add(id(x))
+                _order.tick()
+                if len(x) == 3 and x[0] == 'loopvar' and x[2] == depth:
+                    if x[1] in steps and x[1] not in names:
+                        names.add(x[1])
+                        todo += [w for _, w in steps[x[1]][1]]
+                else:
+                    todo += x
+        return frozenset((n, steps[n]) for n in names)
 
     def _unroll(self, init, c, step, body, states):
         """A for loop from 0 to a constant <= 8 whose counter the body does not write: run each pass."""
@@ -2003,7 +2153,7 @@ def summary(body, types=(), facts=None, until=None):
 def summary_uncached(body, types=(), facts=None):
     toks = tokenize(body)
     stmts = normalise(parse_block(toks, set(types)), facts)
-    r = Runner((), facts)
+    r = Runner(facts.parameters if facts else (), facts)
     try:
         r.arrays = {n for n, own in _declared(stmts, []) if own}     # known before a loop's body is read
         states = r.run(stmts, [State()])
@@ -2025,6 +2175,33 @@ def outcomes(sigs):
     return out
 
 
+def _covers(atoms):
+    """(number of free truth values, for each atom the set of them it is the `or` of). An atom is one of its own,
+    but tests of one value with several masks (x & 1, x & 2, x & 3) share the values of its bits."""
+    masks = collections.defaultdict(set)
+    parts = []
+    for a in atoms:
+        x = m = None
+        if a[0] == 'bin' and a[1] == '&':
+            x, m = (a[2], a[3]) if a[3][0] == 'num' else (a[3], a[2])
+        parts.append((x, m[1]) if m and m[0] == 'num' and 0 < m[1] < 1 << 32 else None)
+        if parts[-1]:
+            masks[x].add(m[1])
+    free, cells, out = 0, {}, []
+    for x, ms in masks.items():
+        for bit in range(32):
+            key = (x, tuple(sorted(m for m in ms if m >> bit & 1)))
+            if key[1] and key not in cells:
+                cells[key], free = 1 << free, free + 1
+    for p in parts:
+        if p:
+            out.append(sum(v for (x, ms), v in cells.items() if x == p[0] and p[1] in ms))
+        else:
+            out.append(1 << free)
+            free += 1
+    return free, out
+
+
 def same_logic(oa, ob, samples=4096):
     """Whether every assignment of the condition atoms reaches the same outcomes in both: the
     conditions compared as formulas, so the order and the spelling of the tests do not matter."""
@@ -2044,25 +2221,191 @@ def same_logic(oa, ob, samples=4096):
     cb.sort(key=lambda kc: number.get(kc[0], len(number)))       # the same outcome, the same number
     if [k for k, _ in ca] != [k for k, _ in cb]:
         return False
-    if len(atoms) <= 12:
-        space = range(1 << len(atoms))
+    free, covers = _covers(atoms)
+
+    def values(mask):           # the free values the atoms in mask are made of
+        return functools.reduce(int.__or__, (c for i, c in enumerate(covers) if mask >> i & 1), 0)
+    if free <= 12:
+        space = range(1 << free)
     else:
-        rng = random.Random(len(atoms))
+        rng = random.Random(free)
         # random values alone reach no path of many conditions: also the values each path asks for
         paths = [x for _, cs in ca + cb for x in cs][:samples]
-        space = itertools.chain((rng.getrandbits(len(atoms)) for _ in range(samples)),
-                                (rng.getrandbits(len(atoms)) & ~mask | value for mask, value in paths))
-    for n, bits in enumerate(space):
+        space = itertools.chain((rng.getrandbits(free) for _ in range(samples)),
+                                ((rng.getrandbits(free) | values(value)) & ~values(mask & ~value) for mask, value in paths))
+    for n, given in enumerate(space):
         if n % 64 == 0:
             _order.tick()
+        bits = sum(1 << i for i, c in enumerate(covers) if given & c)
         if reach(ca, bits) != reach(cb, bits):
             return False
     return True
 
 
+@functools.lru_cache(maxsize=4)
+def _statements(body, types, facts):
+    return normalise(parse_block(tokenize(body), set(types)), facts)
+
+
+def _pointed_at(x, acc):
+    """The names whose address a statement or expression takes other than as an argument of a call."""
+    if isinstance(x, tuple) and x[:1] == ('call',):
+        for a in x[2]:
+            _pointed_at(a[2] if a[:2] == ('un', '&') else a, acc)
+        return _pointed_at(x[1], acc)
+    if isinstance(x, tuple) and x[:2] == ('un', '&'):
+        root = x[2]
+        while root[0] in ('mem', 'idx'):
+            root = root[1]
+        if root[0] == 'id':
+            acc.add(root[1])
+    if isinstance(x, (tuple, list)):
+        for y in x:
+            if isinstance(y, (tuple, list)):
+                _pointed_at(y, acc)
+    return acc
+
+
+def _kept_address(x):
+    """Whether a body keeps the address of a local: `&x`, an array's name or a reference anywhere but as an
+    argument of a call. What a later call does to the local then depends on code far from it."""
+    if isinstance(x, list):
+        return any(_kept_address(y) for y in x)
+    if not isinstance(x, tuple) or not x:
+        return False
+    if x[0] == 'decl' and any(re.search(r'&', t) for t in x[2]):
+        return True
+    if x[0] == 'call':
+        return any(_kept_address(a[2] if a[:2] == ('un', '&') else a) for a in x[2]) or _kept_address(x[1])
+    if x[:2] == ('un', '*') and x[2][0] == 'cast':            # *(T *)&x reads x
+        inner = x[2]
+        while inner[0] == 'cast':
+            inner = inner[2]
+        return _kept_address(inner[2] if inner[:2] == ('un', '&') else inner)
+    if x[:2] == ('un', '&'):
+        return True
+    return any(_kept_address(y) for y in x if isinstance(y, (tuple, list)))
+
+
+def _array_kept(x, arrays):
+    """Whether an array's name stands anywhere but before an index or as an argument of a call."""
+    if isinstance(x, list):
+        return any(_array_kept(y, arrays) for y in x)
+    if not isinstance(x, tuple) or not x:
+        return False
+    if x[0] == 'id':
+        return x[1] in arrays
+    if x[0] == 'decl':
+        return any(_array_kept(init, arrays) for _, init, _ in x[1] if init)
+    if x[0] == 'idx':
+        return _array_kept(x[2], arrays) or x[1][0] != 'id' and _array_kept(x[1], arrays)
+    if x[0] == 'call':
+        return any(a[0] != 'id' and _array_kept(a, arrays) for a in x[2]) or _array_kept(x[1], arrays)
+    return any(_array_kept(y, arrays) for y in x if isinstance(y, (tuple, list)))
+
+
+def _bare_declarations(st, acc):
+    """name -> type of every `T name;` alone in its declaration."""
+    if isinstance(st, (tuple, list)):
+        if len(st) == 3 and st[0] == 'decl' and len(st[1]) == 1 and st[1][0][1] is None:
+            acc[st[1][0][0]] = st[2][0]
+        for x in st:
+            if isinstance(x, (tuple, list)):
+                _bare_declarations(x, acc)
+    return acc
+
+
+def _without_declarations(st, names):
+    if isinstance(st, list):
+        return [_without_declarations(x, names) for x in st
+                if not (x and x[0] == 'decl' and len(x[1]) == 1 and x[1][0][1] is None and x[1][0][0] in names)]
+    if isinstance(st, tuple) and st and st[0] in ('block', 'if', 'while', 'do', 'for', 'switch'):
+        return tuple(_without_declarations(x, names) if isinstance(x, (tuple, list)) else x for x in st)
+    return st
+
+
+def local_change(a, b, types=(), facts=None, until=None):
+    """True when b differs from a in one run of statements and that run does the same from any state: the same
+    effects under the same conditions, the same values left in every local that anything else names. It needs
+    no path through the rest of the body, whose paths may be hundreds. False means only that it does not show."""
+    global _order
+    types = tuple(sorted(types))
+    x, y = _statements(a, types, facts), _statements(b, types, facts)
+    declared = _declared(x, []) + _declared(y, [])
+    arrays = {n for n, own in declared if own}
+    if any(_kept_address(z) or _array_kept(z, arrays) for z in (x, y)):
+        return False
+    known = dict(facts.parameters) if facts else {}
+    # a declaration without a value does nothing where it stands: only its type counts, when the name is declared once
+    bare = [_bare_declarations(z, {}) for z in (x, y)]
+    once = [collections.Counter(n for n, _ in _declared(z, [])) for z in (x, y)]
+    same = {n: t for n, t in bare[0].items() if bare[1].get(n) == t and once[0][n] == once[1][n] == 1 and n not in known}
+    known.update(same)
+    x, y = _without_declarations(x, same), _without_declarations(y, same)
+    live = set()
+
+    def listed(st):
+        return [] if st is None else st[1] if st[0] == 'block' else [st]
+
+    while True:
+        p = 0
+        while p < min(len(x), len(y)) and x[p] == y[p]:
+            p += 1
+        q = 0
+        while q < min(len(x), len(y)) - p and x[len(x) - 1 - q] == y[len(y) - 1 - q]:
+            q += 1
+        for st in x[:p]:
+            if st[0] == 'decl':
+                known.update((n, t) for (n, _, _), t in zip(st[1], st[2]))
+        for st in x[len(x) - q:]:
+            _ids(st, live)
+        x, y = x[p:len(x) - q], y[p:len(y) - q]
+        if not x and not y:
+            return True
+        if len(x) != 1 or len(y) != 1 or x[0][0] != y[0][0] or x[0][0] not in ('block', 'if', 'while', 'do', 'for'):
+            break
+        s, t = x[0], y[0]
+        if s[0] == 'block':
+            x, y = s[1], t[1]
+            continue
+        parts = [n for n in range(1, len(s)) if s[n] != t[n]]
+        bodies = {'if': (2, 3), 'while': (2,), 'do': (1,), 'for': (4,)}[s[0]]
+        if len(parts) != 1 or parts[0] not in bodies:
+            break
+        if s[0] != 'if':                          # the next pass, or the test, reads what this one leaves
+            if s[0] == 'for' and s[1] and s[1][0] == 'decl':
+                known.update((n, ty) for (n, _, _), ty in zip(s[1][1], s[1][2]))
+            live |= (_ids(s, set()) | _ids(t, set())) & set(known)       # not what the body declares itself
+        x, y = listed(s[parts[0]]), listed(t[parts[0]])
+
+    types = [{(n, t) for st in side if st[0] == 'decl' for (n, _, _), t in zip(st[1], st[2]) if n in live} for side in (x, y)]
+    if types[0] != types[1]:                      # what is left there later means something else
+        return False
+    _order = Order(until)
+    ends = []
+    for side in (x, y):
+        r = Runner(known, facts)
+        r.types = dict(known)
+        r.arrays = set(arrays)
+        r.keep = frozenset(live)
+        states = r.run(side, [State()])
+        ends.append([(s, s.signature()) for s in states])
+    names = {k for side in ends for s, _ in side for k in s.env if re.match(r'\w+', k).group(0) in live}
+    sides = [frozenset((sig[0], sig[1], (sig[2], s.done, s.flow, frozenset(
+        (k, s.env.get(k, ('local?', k))) for k in names) if not s.done else None)) for s, sig in side) for side in ends]
+    return sides[0] == sides[1] or same_logic(outcomes(sides[0]), outcomes(sides[1]))
+
+
 def equivalent(a, b, types=(), facts=None, until=None):
     """(True | False | None, why). None: not provable, because a body is not readable, has too many paths or too
     big values (MAX_PATHS, MAX_NODES, MAX_TREE), or time.monotonic() passed `until`."""
+    try:
+        if local_change(a, b, types, facts, until):
+            return True, ''
+    except OutOfTime:
+        return None, 'out of time'
+    except (Unsupported, TooMany, RecursionError, IndexError, Fork):
+        pass
     sides = []
     for body, name in ((a, 'start'), (b, 'candidate')):
         try:

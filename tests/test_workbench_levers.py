@@ -529,7 +529,7 @@ def test_equiv_keeps_few_summaries_and_the_start_stays_cached():
         equiv.equivalent(start, start.replace('return x;', 'return x + %d - %d;' % (k, k)))
     assert equiv._summary.cache_info().currsize <= equiv.SUMMARY_CACHE
     hits = equiv._summary.cache_info().hits
-    equiv.equivalent(start, start.replace('f();', 'f(); ;'))
+    equiv.equivalent(start, start.replace('f();', 'g();'))
     assert equiv._summary.cache_info().hits > hits
 
 

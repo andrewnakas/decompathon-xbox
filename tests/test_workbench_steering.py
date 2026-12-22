@@ -67,7 +67,7 @@ def context(text=UNIT):
 
 def facts(text=UNIT):
     cx, body = context(text), mutators.body_of(text, ADDR)
-    return equiv.Facts({}, lambda t: cx.etype(t, body), cx.refs)
+    return cx.facts(body, {})
 
 
 def same(a, b):
@@ -239,15 +239,16 @@ def test_equiv_words_a_refusal_without_printing_the_paths():
 def test_equiv_stops_at_its_time_limit_and_does_not_remember_it():
     start = '\n    f(a);\n    return a;\n'
     equiv._summary.cache_clear()
-    assert equiv.equivalent(start, start, until=0) == (None, 'out of time')
-    assert equiv.equivalent(start, start) == (True, '')
+    other = start.replace('return a', 'return b')
+    assert equiv.equivalent(start, other, until=0) == (None, 'out of time')
+    assert equiv.equivalent(start, other)[0] is False and equiv.equivalent(start, start) == (True, '')
 
 
 def test_equiv_bounds_the_parts_it_keeps(monkeypatch):
     monkeypatch.setattr(equiv, 'MAX_NODES', 50)
     equiv._summary.cache_clear()
     long = '\n    int x = a;\n' + ''.join(f'    x = x * {n} + f(x);\n' for n in range(2, 60)) + '    return x;\n'
-    assert equiv.equivalent(long, long)[0] is None
+    assert equiv.equivalent(long, long.replace('x = a;', 'x = b;'))[0] is None
     equiv._summary.cache_clear()
 
 
@@ -321,3 +322,135 @@ def test_a_float_copied_through_its_bits_is_reported_as_unlisted():
         assert steering.unlisted(body, start) and not steering.unlisted(body, body)
     for body in made(steering.slot_copy).values():
         assert not steering.unlisted(body, start)
+
+
+# ---------------------------------------------------------------- what a narrow place keeps
+
+NARROW = '''struct Item {
+    short count;
+    unsigned char kind;
+    int total;
+    float weight;
+    Item *next;
+};
+int func_0001AAA0(int value);
+
+int func_00011070(Item *item, int index)
+{
+    short sum = item->count + index;
+    short count = item->count;
+    int i;
+    for (i = 0; i < count; i++)
+    {
+        func_0001AAA0(i);
+    }
+    item->total = sum;
+    return count + i;
+}
+'''
+
+
+def change(old, new, text=NARROW):
+    start = mutators.body_of(text, ADDR)
+    assert old in start
+    return equiv.equivalent(start, start.replace(old, new), facts=facts(text))[0]
+
+
+def test_equiv_refuses_a_wider_local_that_drops_a_wrap():
+    assert change('short sum = item->count + index;', 'int sum = item->count + index;') is not True
+    assert change('short sum = item->count + index;', 'int sum = (short)(item->count + index);') is True
+    assert change('short count = item->count;', 'int count = item->count;') is True          # known to fit
+    assert change('short count = item->count;', 'unsigned long count = item->count;') is not True   # -1 becomes large
+    assert change('short count = item->count;', 'char count = item->count;') is not True
+    assert change('item->total = sum;', 'item->total = (short)sum;') is True
+    assert change('item->total = sum;', 'item->total = (unsigned short)sum;') is not True
+    kind = NARROW.replace('item->count', 'item->kind').replace('short count', 'unsigned char count')
+    assert change('unsigned char count = item->kind;', 'unsigned long count = item->kind;', kind) is True
+
+
+def test_equiv_refuses_a_narrow_step_made_wide():
+    text = NARROW.replace('int i;', 'short i;')
+    assert change('short i;', 'int i;', text) is not True
+    text = NARROW.replace('int index)', 'short index)').replace('short sum = item->count + index;', 'index++;').replace(
+        'total = sum', 'total = index')
+    assert change('index++;', 'index = index + 1;', text) is True
+    assert change('item->total = index;', 'item->total = index + 1;', text.replace('index++;', '')) is not True
+
+
+def test_equiv_a_float_put_in_an_integer_loses_its_fraction():
+    text = NARROW.replace('short sum = item->count + index;', 'float sum = item->weight;')
+    assert change('float sum', 'int sum', text) is True                      # the store to an int takes it off anyway
+    assert change('float sum', 'int sum', text.replace('total = sum', 'weight = sum')) is not True
+    assert change('item->total = sum;', 'item->total = (int)sum;', text) is True
+
+
+def test_equiv_compares_how_a_loop_steps():
+    assert change('i++)', 'i += 2)') is not True
+    assert change('i = 0;', 'i = 1;') is not True
+    assert change('i++)', '++i)') is True
+    assert change('i++)', 'i = i + 1)') is True
+    assert change('func_0001AAA0(i);', 'func_0001AAA0(i);\n        i = i + index;') is not True
+
+
+def test_equiv_types_an_expression_of_a_local_the_candidate_adds():
+    text = FLOATS.replace('item->kind = kind + 1;', '*(int *)&item->next->weight = kind;')
+    start = mutators.body_of(text, ADDR)
+    copied = start.replace('*(int *)&item->next->weight = kind;', 'Item *other = item;\n    *(int *)&other->next->weight = kind;')
+    f = context(text).facts(start, {})
+    assert equiv.equivalent(start, copied, facts=f)[0] is True
+    assert context(text).facts(start, {}).etype_with(('mem', ('id', 'other'), 'weight', True), {'other': 'Item *'}) == 'float'
+
+
+def test_equiv_a_local_lives_as_long_as_a_pointer_to_it():
+    start = '\n    Vector3 add;\n    add.x = a;\n    f(out, &add);\n    return 0;\n'
+    through = start.replace('f(out, &add);', 'Vector3 *at = &add;\n    f(out, at);')
+    assert equiv.equivalent(start, through)[0] is True
+    assert equiv.equivalent(start, through.replace('add.x = a;', 'add.x = b;'))[0] is False
+
+
+def test_equiv_a_loop_in_a_loop_steps_its_own_variable():
+    start = ('\n    for (int i = 0; i < n; i++)\n    {\n        int j = i;\n        while (j < n)\n        {\n'
+             '            f(j);\n            j++;\n        }\n    }\n')
+    outside = start.replace('int j = i;', 'j = i;').replace('    for (int i', '    int j;\n    for (int i', 1)
+    assert equiv.equivalent(start, outside)[0] is True
+    assert equiv.equivalent(start, outside.replace('j++;', 'j += 2;'))[0] is False
+    assert equiv.equivalent(start, outside.replace('        j = i;\n', ''))[0] is not True
+
+
+def test_equiv_reads_a_test_and_its_opposite_as_one():
+    start = '\n    if (t != %s)\n    {\n        f(1);\n    }\n    else\n    {\n        f(2);\n    }\n'
+    other = '\n    if (t == %s)\n    {\n        f(2);\n    }\n    else\n    {\n        f(1);\n    }\n'
+    for z in ('0.0f', '1.0f', '0', '3', 'other'):
+        assert equiv.equivalent(start % z, other % z)[0] is True, z
+        assert equiv.equivalent(start % z, start.replace('!=', '==') % z)[0] is False, z
+
+
+def test_equiv_reads_masks_of_one_value_by_their_bits():
+    start = '\n    if ((p->g & 1) || (p->g & 2))\n    {\n        f(1);\n    }\n'
+
+    def against(test):
+        return equiv.equivalent(start, start.replace('(p->g & 1) || (p->g & 2)', test))[0]
+    assert against('p->g & 3') is True
+    assert against('(p->g & 3) && !(p->g & 4) || (p->g & 1) || (p->g & 6) && (p->g & 2)') is True
+    for bad in ('p->g & 1', 'p->g & 7', 'p->h & 3', '(p->g & 1) && (p->g & 2)', '(p->g & 3) && !(p->g & 4)'):
+        assert against(bad) is False, bad
+    many = ' || '.join(f'(p->g & {1 << n})' for n in range(16))             # more values than are all tried
+    assert equiv.equivalent(start.replace('(p->g & 1) || (p->g & 2)', many), start.replace(
+        '(p->g & 1) || (p->g & 2)', 'p->g & 0xffff'))[0] is True
+    assert equiv.equivalent(start.replace('(p->g & 1) || (p->g & 2)', many), start.replace(
+        '(p->g & 1) || (p->g & 2)', 'p->g & 0x7fff'))[0] is False
+
+
+def test_equiv_a_cast_to_the_type_a_place_has_is_nothing():
+    assert change('func_0001AAA0(i);', 'func_0001AAA0((int)i);') is True
+    assert change('item->total = sum;', 'item->total = (short)sum;') is True
+    assert change('func_0001AAA0(i);', 'func_0001AAA0((short)i);') is not True
+
+
+def test_equiv_a_mask_hides_a_wrap_it_is_within():
+    text = NARROW.replace('short sum = item->count + index;', 'unsigned short sum = item->total & 0xff;')
+    assert change('= item->total & 0xff;', '= item->total;\n    sum &= 0xff;', text) is True
+    wide = text.replace('0xff', '0x1ffff')
+    assert change('= item->total & 0x1ffff;', '= item->total;\n    sum &= 0x1ffff;', wide) is not True
+    signed = text.replace('unsigned short sum = item->total & 0xff', 'int sum = item->total & 0xffff')
+    assert change('= item->total & 0xffff;', '= (signed char)item->total;\n    sum &= 0xffff;', signed) is not True

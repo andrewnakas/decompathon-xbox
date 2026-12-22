@@ -28,7 +28,7 @@ the rest to review: what a check cannot read it does not refuse.
 """
 import collections, re
 
-from . import mine
+from . import mine, static_order
 
 PREC = {'*': 13, '/': 13, '%': 13, '+': 12, '-': 12, '<<': 11, '>>': 11, '<': 10, '<=': 10, '>': 10, '>=': 10,
         '==': 9, '!=': 9, '&': 8, '^': 7, '|': 6, '&&': 5, '||': 4, '?': 3, ':': 3,
@@ -45,7 +45,7 @@ IDENT = re.compile(r'[A-Za-z_]\w*$')
 
 
 def _code(body):
-    return mine.strip_comments(body)
+    return static_order.plain(mine.strip_comments(body))
 
 
 def _tokens(text):
@@ -219,12 +219,12 @@ FILL_TARGET = re.compile(r'\b(?:memset|memcpy)\s*\(\s*&?\s*([A-Za-z_][\w\s\.\->]
 FUNCTION_CAST = re.compile(r'\(\s*(?:__\w+\s+)?\*\s*\)\s*\(')
 
 
-def _effects(body):
+def _effects(body, parameters=()):
     """(functions called, names stored to). memset and memcpy are not counted as calls but as stores
     to the place they fill: a loop over the same elements may take their place (equiv checks it)."""
     c = _code(body)
     calls = {m.group(1) for m in CALLED.finditer(c)} - mine.NOT_TYPES - TYPE_WORDS - KEYWORD_HEADS - set(FILLS)
-    locs = set(_locals(body))
+    locs = set(_locals(body)) | set(parameters)
     stores = set()
     for m in FILL_TARGET.finditer(c):
         name = re.findall(r'[A-Za-z_]\w*', m.group(1))[-1]
@@ -270,11 +270,12 @@ def _no_effect(body):
 FAKEMATCH_WORDS = ('inline assembly', 'naked', 'goto', 'static data')
 
 
-def legal(body, start, types=(), fakematch=False):
+def legal(body, start, types=(), fakematch=False, parameters=()):
     """None, or why review would refuse this rewrite of the start. With
     fakematch, steering forms pass (the unit will carry a FAKEMATCH note);
     assembly, naked functions, a call through a function cast and a dropped
-    call or store are still refused."""
+    call or store are still refused.
+    parameters: the function's own, a store to which is no effect."""
     c, c0 = _code(body), _code(start)
     if len(FUNCTION_CAST.findall(c)) > len(FUNCTION_CAST.findall(c0)):
         return 'a function called as another type'
@@ -282,8 +283,8 @@ def legal(body, start, types=(), fakematch=False):
         for what, pat in WORDS:
             if what in FAKEMATCH_WORDS and len(re.findall(pat, c, re.M)) > len(re.findall(pat, c0, re.M)):
                 return what
-        calls, stores = _effects(body)
-        calls0, stores0 = _effects(start)
+        calls, stores = _effects(body, parameters)
+        calls0, stores0 = _effects(start, parameters)
         if calls0 - calls:
             return 'a call is dropped: ' + ','.join(sorted(calls0 - calls))
         if stores0 - stores:
@@ -299,8 +300,8 @@ def legal(body, start, types=(), fakematch=False):
     why = _aliases(body, start)
     if why:
         return why
-    calls, stores = _effects(body)
-    calls0, stores0 = _effects(start)
+    calls, stores = _effects(body, parameters)
+    calls0, stores0 = _effects(start, parameters)
     if calls0 - calls:
         return 'a call is dropped: ' + ','.join(sorted(calls0 - calls))
     if stores0 - stores:
