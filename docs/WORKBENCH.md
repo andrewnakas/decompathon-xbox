@@ -249,7 +249,11 @@ therefore in that brace style: carry the change into the unit by hand.
   unrolled, and loops that a flag or a constant ends after one pass, which are
   their body. `volatile` does not change a value, `*(T *)&x` is x when T is
   its type, and a call that takes a local's address (or takes it by reference,
-  by the unit's declarations) may write it. A body it cannot read is not checked: the log says so at the
+  by the unit's declarations) may write it. Reading a body has fixed bounds in
+  time (5 s in a search) and in the nodes and size of its values: past them it
+  counts as not provable, never as equivalent. A start that is itself too slow
+  to read is searched unchecked, and a MATCH is then checked once with 60 s.
+  A body it cannot read is not checked: the log says so at the
   start, and a MATCH whose body differs from the start's is then reported as
   `MATCH UNCHECKED` (in the `== done` line, the written file's line and
   search-all's summary). Read such a match against the start before using it.

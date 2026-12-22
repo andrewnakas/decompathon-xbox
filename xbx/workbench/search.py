@@ -21,6 +21,10 @@ import collections, difflib, itertools, os, random, re, time
 from . import classify, equiv, ledger, levers, metrics, mutators, scorer, steering
 
 SEARCH_TOOL_TIMEOUT = 30  # seconds one compiler run may take during a search (XBX_TOOL_TIMEOUT overrides)
+CHECK_SECONDS = 5          # one equivalence check may take this long; a start that needs more is searched unchecked
+POOL = 4000                # states kept; past it the best quarter stays (a long search compiles tens of thousands)
+PENDING_BYTES = 100 << 20  # text of candidates made and not yet drawn; past it only the beam keeps its own
+FINAL_SECONDS = 60         # ... and the check of the MATCH it ends with
 NEAR_CALLS_MIN = 4         # fewer differing instructions than this are next to some call in most functions
 NUMBERS = ('match', 'lock', 'dist', 'sem', 'frame', 'first')
 
@@ -41,12 +45,11 @@ PRIORS = dict(swap_stores=3.0, up_reorder=1.5, up_move_statement=1.5, up_reorder
 
 
 class State:
-    __slots__ = ('body', 'text', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'exhausted',
+    __slots__ = ('body', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'exhausted',
                  'targets', 'unmade')
 
-    def __init__(self, body, text, v, flags, path, order):
-        self.body, self.text, self.v = body, text, v
-        self.hash = scorer.digest(text)
+    def __init__(self, body, digest, v, flags, path, order):
+        self.body, self.hash, self.v = body, digest, v
         self.key = metrics.key(v)
         self.flags, self.path, self.order = flags, path, order
         self.expanded, self.pending, self.exhausted = 0, None, False
@@ -123,6 +126,7 @@ class Search:
         os.makedirs(self.out, exist_ok=True)
         self.logf = open(os.path.join(self.out, 'log.txt'), 'a', encoding='utf-8')
         self.pool, self.seen = {}, set()
+        self.compiled = 0                           # states admitted (some leave the pool)
         self.counter = itertools.count()
         self.tries = collections.Counter()
         self.wins = collections.Counter()
@@ -169,7 +173,7 @@ class Search:
     # ---------------------------------------------------------------- weights
     def weights(self, start):
         try:
-            verdict, _ = scorer.examine(self.addr, start.text, origin='search:start', keep=False)
+            verdict, _ = scorer.examine(self.addr, self.full(start.body), origin='search:start', keep=False)
             d = classify.diagnose(verdict, self.project.image.base, self.project.rows.get(self.addr))
             classes, keys = d['classes'], d['hint_keys']
         except Exception as e:  # noqa: BLE001
@@ -203,7 +207,7 @@ class Search:
         path = os.path.join(self.project.workdir(self.addr),
                             f'e{os.getpid()}' + (os.path.splitext(self.project.unit_glob)[1] or '.cpp'))
         with open(path, 'w', encoding='utf-8') as f:
-            f.write(start.text)
+            f.write(self.full(start.body))
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 verdict, v, rx, ry, ops = wcli._sides(self.addr, path)
@@ -250,9 +254,10 @@ class Search:
             out.append((it, text, v))
         return out
 
-    def admit(self, body, text, v, parent, note):
+    def admit(self, body, v, parent, note):
         _, flags = mutators.policy(body, self.body0)
-        st = State(body, text, v, flags, (parent.path if parent else []) + ([note] if note else []), next(self.counter))
+        st = State(body, scorer.digest(self.full(body)), v, flags, (parent.path if parent else []) + ([note] if note else []), next(self.counter))
+        self.compiled += st.hash not in self.pool
         self.pool.setdefault(st.hash, st)
         return self.pool[st.hash]
 
@@ -265,7 +270,7 @@ class Search:
         st.targets = set()
         try:
             from . import asm
-            verdict, v = scorer.examine(self.addr, st.text, origin='search:start', keep=False)
+            verdict, v = scorer.examine(self.addr, self.full(st.body), origin='search:start', keep=False)
             if 'error' in v or v.get('match'):
                 return st.targets
             row = self.project.rows.get(self.addr)
@@ -282,11 +287,11 @@ class Search:
                 for j in range(j1, max(j2, j1 + 1)):
                     if y:
                         offs.add(y[min(j, len(y) - 1)].off)
-            lm = scorer.line_map(self.addr, st.text)
+            lm = scorer.line_map(self.addr, self.full(st.body))
             if not lm:
                 return st.targets
-            s0, _ = mutators.function_body(st.text, self.addr)
-            first = st.text[:s0].count('\n') + 1           # line (from 1) holding the body's opening brace
+            s0, _ = mutators.function_body(self.full(st.body), self.addr)
+            first = self.full(st.body)[:s0].count('\n') + 1           # line (from 1) holding the body's opening brace
             for off in offs:
                 cands = [l for o, l in lm if o <= off]
                 if cands:
@@ -345,6 +350,13 @@ class Search:
                     st.pending[m.__name__] = keep
         return st.pending
 
+    def same(self, body):
+        """Whether equiv shows body to do what the start does, within CHECK_SECONDS and the search's time limit."""
+        until = time.monotonic() + CHECK_SECONDS
+        if self.deadline:
+            until = min(until, time.monotonic() + self.deadline - time.time())
+        return equiv.equivalent(self.body0, body, facts=self.facts, until=until)[0] is True
+
     def draw(self, st):
         """A candidate of st not seen before, or None: st is then exhausted, unless the time
         limit passed (the candidates are checked one at a time, each against the limit)."""
@@ -363,8 +375,7 @@ class Search:
                 continue
             self.seen.add(h)
             if self.checked:
-                same, why = equiv.equivalent(self.body0, body, facts=self.facts)
-                if same is not True:
+                if not self.same(body):
                     self.refused[name] += 1
                     continue
             return body, name, note
@@ -375,7 +386,14 @@ class Search:
 
     def beam(self):
         live = sorted(self.pool.values(), key=lambda s: (s.key, len(s.flags), len(s.path), s.order))
-        return [s for s in live if not s.exhausted][:self.width]
+        beam = [s for s in live if not s.exhausted][:self.width]
+        if len(live) > POOL:
+            self.pool = {s.hash: s for s in live[:POOL // 4] + beam}
+        if sum(len(b) for s in live if s.pending for c in s.pending.values() for b, _ in c) > PENDING_BYTES:
+            for s in live:
+                if s not in beam:         # what was drawn is in `seen`: the rest can be made again
+                    s.pending, s.unmade = None, []
+        return beam
 
     # ---------------------------------------------------------------- ablation
     def ablate(self, st):
@@ -412,14 +430,14 @@ class Search:
                     continue
                 if not same_lines(body, self.body0, best.body):
                     continue        # half of a move: a statement lost or doubled
-                if self.checked and equiv.equivalent(self.body0, body, facts=self.facts)[0] is not True:
+                if self.checked and not self.same(body):
                     continue
                 self.seen.add(scorer.digest(self.full(body)))
                 what = ', '.join(f'{i1}-{i2}' for _, i1, i2, _, _ in sel)
                 [(_, text, v)] = self.score([(body, best, 'ablate', f'revert start lines {what}')])
                 if 'error' in v or metrics.key(v) > best.key:
                     continue
-                best = self.admit(body, text, v, best, f'ablated: start lines {what} restored')
+                best = self.admit(body, v, best, f'ablated: start lines {what} restored')
                 changed = True
             if not changed:
                 break
@@ -433,7 +451,7 @@ class Search:
         name = f'{kind or ("best" if clean else "flag")}_{self.written:04d}{ext}'
         path = os.path.join(self.out, name)
         with open(path, 'w', encoding='utf-8') as f:
-            f.write(st.text)
+            f.write(self.full(st.body))
         ledger.set_path(self.addr, st.hash, path)
         diff = [l.rstrip('\n') for l in difflib.unified_diff(self.body0.splitlines(True), st.body.splitlines(True), n=0)
                 if not l.startswith(('---', '+++'))]
@@ -451,12 +469,18 @@ class Search:
         if not best.v.get('match'):
             return
         try:
-            self.conflicts = declaration_conflicts(self.addr, best.text)
+            self.conflicts = declaration_conflicts(self.addr, self.full(best.body))
         except Exception as e:  # noqa: BLE001
             self.log(f'   the declaration check failed ({type(e).__name__} {str(e)[:120]}): run xbx match --strict')
         for c in self.conflicts:
             self.log('   CONFLICT: ' + c)
         if not self.checked and best.body != self.body0:
+            same, why = equiv.equivalent(self.body0, best.body, facts=self.facts, until=time.monotonic() + FINAL_SECONDS)
+            if same is True:            # the start was only too slow to check every candidate against
+                self.checked = True
+                return
+            if same is False:
+                self.log(f'   not equivalent to the start: {why}')
             self.log('   UNCHECKED: the equivalence check could not read the start; read the MATCH against the '
                      'start before using it')
 
@@ -475,7 +499,7 @@ class Search:
                 self.body0, text, v = norm, text2, v2
             else:
                 self.log('   the start scores differently with its braces on their own lines; searching it as written')
-        return self.admit(self.body0, text, v, None, '')
+        return self.admit(self.body0, v, None, '')
 
     def other_starts(self):
         """More starting points for the beam: the files given with --also and the best --ancestors
@@ -507,7 +531,7 @@ class Search:
             if mutators.policy(body, self.body0)[0]:
                 self.log(f'   other start {name}: refused by the text rules')
                 continue
-            if self.checked and equiv.equivalent(self.body0, body, facts=self.facts)[0] is not True:
+            if self.checked and not self.same(body):
                 self.log(f'   other start {name}: not equivalent to the start')
                 continue
             items.append((body, None, 'start', name))
@@ -515,7 +539,7 @@ class Search:
         for (body, _, _, name), text, v in (self.score(items) if items else []):
             if 'error' in v:
                 continue
-            st = self.admit(body, text, v, None, f'other start: {name}')
+            st = self.admit(body, v, None, f'other start: {name}')
             self.seen.add(st.hash)
             self.log(f'   other start {name}: {fmt(v)}')
             out.append(st)
@@ -539,7 +563,7 @@ class Search:
             return start
         self.w = self.weights(start)
         try:
-            equiv.summary(self.body0, facts=self.facts)
+            equiv.summary(self.body0, facts=self.facts, until=time.monotonic() + CHECK_SECONDS)
         except Exception as e:  # noqa: BLE001
             self.checked = False
             self.log(f'   the equivalence check cannot read the start ({type(e).__name__} {str(e)[:80]}): '
@@ -584,7 +608,7 @@ class Search:
                 if 'error' in v:
                     self.errors[mut] += 1
                     continue
-                st = self.admit(body, text, v, parent, f'{mut}: {note}')
+                st = self.admit(body, v, parent, f'{mut}: {note}')
                 if st.key < parent.key:
                     self.wins[mut] += 1
                 if not st.flags and st.v['lock'] < lowest.v['lock'] and st.key >= best.key:
@@ -603,7 +627,7 @@ class Search:
                         self.write(a, start)
         self.check_match(best)
         self.log(f'== done {self.addr:08X}: start {fmt(start.v)} -> best {self.show(best)} in {time.time() - t0:.0f}s, '
-                 f'{self.compiles} candidates scored (ledger hits included), {len(self.pool)} distinct states that compiled')
+                 f'{self.compiles} candidates scored (ledger hits included), {self.compiled} distinct states that compiled')
         self.log('   per mutator (tried/compile errors/improved the parent): ' + ' '.join(
             f'{n}={self.tries[n]}/{self.errors[n]}/{self.wins[n]}' for n in sorted(self.tries, key=lambda n: -self.tries[n])))
         if self.refused:
