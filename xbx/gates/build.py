@@ -87,15 +87,16 @@ def link(project, obj, unit, placement, discarded=()):
     return out
 
 
-def padded_tail(project, image, addr, base, blob):
+def padded_tail(project, image, addr, base, blob, riders=()):
     """The function's own piece equals retail through its row, and past the row both ours and retail's
     bytes are padding (our compiler's fill, retail's assembler `align` filler): the same rule as the
-    match gate's. For a function listed in [rules] jump_filler the row counts up to its ret."""
-    row = project.rows.get(addr)
-    if base != addr or row is None:
+    match gate's. For a function listed in [rules] jump_filler the row counts up to its ret. riders: hand-written
+    callees the unit may carry ([rules.assembly_riders]), judged the same way."""
+    row = project.rows.get(base)
+    if (base != addr and base not in riders) or row is None:
         return False
     size = row['_size']
-    code = before_jump_filler(project, image, addr, size)
+    code = before_jump_filler(project, image, base, size)
     if code is not None:
         return code <= len(blob) and image.read(base, code) == blob[:code] and is_padding(blob[code:]) \
             and base + len(blob) <= (base + code + 15) & ~15
@@ -123,8 +124,10 @@ def run(project):
         except LinkError as e:
             report.problem(unit.path, f'does not link: {e}')
             continue
+        listed = getattr(project, 'assembly_riders', {}).get(unit.addr, ())
         bad = [(base, len(blob)) for base, blob in pieces
-               if image.read(base, len(blob)) != blob and not padded_tail(project, image, unit.addr, base, blob)]
+               if image.read(base, len(blob)) != blob
+               and not padded_tail(project, image, unit.addr, base, blob, listed)]
         if bad:
             report.problem(unit.path, f'linked bytes differ from retail at {bad[0][0]:#x} ({bad[0][1]} bytes)')
             continue

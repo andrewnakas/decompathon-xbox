@@ -18,9 +18,11 @@ A unit is plain C++ that the original compiler could have been given. Refused:
 Where the project's [rules] fakematch is on, a unit with a FAKEMATCH note that
 says why (`// FAKEMATCH: retail keeps the loop pad at 0x117100`) may keep the
 steering statements above, `#pragma auto_inline`, `__declspec(noinline)` and the
-flags in fakematch_cflags. __emit and naked functions stay refused, and so does inline assembly but for the
+flags in fakematch_cflags. __emit and naked functions stay refused (but see below), and so does inline assembly but for the
 functions xbx.toml lists in [rules.assembly]: a unit of one of those may write the instructions listed for it, each
-__asm with a FAKEMATCH note of its own right before it.
+__asm with a FAKEMATCH note of its own right before it. A unit listed in [rules.assembly_riders] may carry the
+hand-written callees listed for it, each a function whose whole body is one __asm block, with a note right before it
+(naked only where [rules] naked_riders lists it); the unit's other code gets no assembly from that.
 Whether a number written in a unit is really an address is checked on the
 machine code, by the match gate.
 """
@@ -163,6 +165,35 @@ def scan_assembly(text, code, allowed):
     return problems
 
 
+NOT_CODE = re.compile(r'\b(?:__asm|_asm|__asm__|asm|_emit|__emit|d[bwdqtf]|align|even|include|incbin)\b', re.I)
+
+
+def take_assembly_riders(project, unit, text, code):
+    """(code without the hand-written callees the unit may carry, what is wrong with those)."""
+    problems = []
+    for addr in sorted(getattr(project, 'assembly_riders', {}).get(unit.addr, ())):
+        name = f'func_{addr:08X}'
+        m = re.search(r'^[ \t]*((?:__declspec\(\w+\)[ \t]+)?)(?:[A-Za-z_]\w*[ \t*]+)+' + name
+                      + r'[ \t]*\([^;{}()]*\)\s*\{\s*__asm\s*\{([^{}]*)\}\s*\}', code, re.M)
+        if not m:
+            continue                                # not carried here, or not of that form: the usual rules judge it
+        spec = m.group(1).strip()
+        if spec and spec != '__declspec(noinline)' and not (
+                spec == '__declspec(naked)' and addr in getattr(project, 'naked_riders', ())):
+            problems.append(f'{name}: {spec} is not allowed on this rider')
+        for line in m.group(2).split('\n'):
+            line = re.sub(r'^\s*[A-Za-z_]\w*[ \t]*:(?!:)', '', line).strip()
+            hit = INSTRUCTION.match(line)
+            if line and (not hit or NOT_CODE.search(line)):
+                problems.append(f'{name}: `{line}` is not one instruction')
+        if not re.search(r'//[ \t]*FAKEMATCH:[^\n]*\n(?:[ \t]*//[^\n]*\n)*[^\n]*\b' + name + r'[ \t]*\(', text):
+            problems.append(f'{name}: needs a // FAKEMATCH: note of its own on the lines right before it')
+        if re.search(r'^[ \t]*#[ \t]*define\b', code, re.M):
+            problems.append('a unit with inline assembly may not define macros')
+        code = code[:m.start()] + '\n' * m.group(0).count('\n') + code[m.end():]
+    return code, problems
+
+
 def scan_text(project, path, text, raw, tier):
     problems = []
     if any(b > 126 or (b < 32 and b not in (9, 10, 13)) for b in raw):
@@ -199,6 +230,9 @@ def scan_text(project, path, text, raw, tier):
 
     code = strip(text)
     allowed = getattr(project, 'assembly', {}).get(unit.addr) if fake else None
+    if fake:
+        code, wrong = take_assembly_riders(project, unit, text, code)
+        problems += wrong
     for rx, why in RULES:
         if rx.search(code) and not (fake and why in STEERING):
             if why == ASSEMBLY and allowed:

@@ -253,3 +253,37 @@ def test_inline_assembly_only_in_the_listed_units_with_the_listed_instructions_a
     }
     for what, text in refused.items():
         assert fake_problems(text, _AssemblyProject), what
+
+
+class _RiderProject(_FakeProject):
+    assembly_riders = {0x11000: {0x12000, 0x13000}}
+    naked_riders = {0x13000}
+
+
+def test_assembly_riders_only_listed_whole_body_and_noted():
+    note = '// FAKEMATCH: hand-written callee, retail 0x12000\n'
+    rider = note + '__declspec(noinline) void __fastcall func_00012000(void *out, unsigned long first)\n{\n    __asm {\n' \
+        '        movss xmm0, dword ptr [esp + 4]\n    L1:\n        jne L1\n    L2: nop\n    }\n}\n'
+    naked = rider.replace('noinline', 'naked').replace('12000', '13000')
+    own = 'int func_00011000()\n{\n    return 1;\n}\n'
+    for text in (rider + own, naked + own, rider + naked + own):
+        assert fake_problems(text, _RiderProject) == []
+        assert fake_problems(text), 'a project that lists nothing refuses it'
+        other = scan.scan_text(_RiderProject(), 'src/funcs/func_00014000.cpp', text, text.encode(), 'matched')
+        assert scan.ASSEMBLY in other
+    refused = {
+        'naked where not listed': rider.replace('noinline', 'naked') + own,
+        'a callee not listed': rider.replace('12000', '15000') + own,
+        'no note': rider.replace(note, '') + '// FAKEMATCH: something else\n' + own,
+        'emitted bytes': rider.replace('jne L1', '_emit 0x90') + own,
+        'data': rider.replace('jne L1', 'db 0x90') + own,
+        'two on a line': rider.replace('jne L1', 'nop __asm _emit 0x90') + own,
+        'data in capitals': rider.replace('jne L1', 'DB 0x90') + own,
+        'data behind a label': rider.replace('L2: nop', 'L2: dd 0x90909090') + own,
+        'C++ beside the block': rider.replace('    }\n}', '    }\n    g();\n}') + own,
+        'assembly in the unit\'s own function': rider + own.replace('return 1;', '__asm mov eax, 1'),
+        'a macro': '#define nop mov eax, 1\n' + rider + own,
+        'the unit itself as assembly': rider.replace('12000', '11000'),
+    }
+    for what, text in refused.items():
+        assert fake_problems(text, _RiderProject), what

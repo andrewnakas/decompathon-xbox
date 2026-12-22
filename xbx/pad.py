@@ -43,6 +43,13 @@ def is_jump_filler(data):
     return True
 
 
+def _ends_in_ret(image, addr, code):
+    end = addr + code
+    if image.read(end - 1, 1) == b'\xc3':
+        return True
+    return code >= 3 and image.read(end - 3, 1) == b'\xc2' and image.read(end - 1, 1) == b'\x00'      # ret n
+
+
 def before_jump_filler(project, image, addr, size):
     """The bytes of code of a function xbx.toml lists in [rules] jump_filler, when retail's code there ends in a `ret`
     that an assembler's filler follows up to the next 16-byte boundary (is_jump_filler). The function's row (size
@@ -54,6 +61,6 @@ def before_jump_filler(project, image, addr, size):
         if code < 1:
             continue
         end = addr + code
-        if image.read(end - 1, 1) == b'\xc3' and is_jump_filler(image.read(end, -end % 16)):
+        if _ends_in_ret(image, addr, code) and is_jump_filler(image.read(end, -end % 16)):
             return code
     return None
