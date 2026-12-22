@@ -222,3 +222,34 @@ def test_search_fakematch_mode_keeps_steering_but_not_assembly_or_dropped_effect
     assert legal.legal(steer, start, fakematch=True) is None
     assert legal.legal(start.replace('    g(x);\n', ''), start, fakematch=True).startswith('a call is dropped')
     assert legal.legal(start.replace('g(x);', '__asm nop'), start, fakematch=True) == 'inline assembly'
+
+
+class _AssemblyProject(_FakeProject):
+    assembly = {0x11000: {'nop', 'stmxcsr'}}
+
+
+def test_inline_assembly_only_in_the_listed_units_with_the_listed_instructions_and_a_note_each():
+    note = '    // FAKEMATCH: retail 0x11001 stores the register straight into the global\n'
+    one = 'void f()\n{\n' + note + '    __asm stmxcsr data_00030000\n}\n'
+    block = 'void f()\n{\n' + note + '    // (a second line)\n    __asm {\n        stmxcsr data_00030000\n        nop\n    }\n}\n'
+    for text in (one, block):
+        assert fake_problems(text, _AssemblyProject) == []
+        assert fake_problems(text), 'a project that lists nothing refuses it'
+        other = scan.scan_text(_AssemblyProject(), 'src/funcs/func_00012000.cpp', text, text.encode(), 'matched')
+        assert scan.ASSEMBLY in other, 'so does every other unit'
+    refused = {
+        'another instruction': one.replace('stmxcsr data_00030000', 'mov eax, 1'),
+        'another instruction in a block': block.replace('        nop', '        ret'),
+        'emitted bytes': block.replace('        nop', '        _emit 0x90'),
+        'data': block.replace('        nop', '        db 0x90'),
+        'two on a line': one.replace('__asm stmxcsr data_00030000', '__asm nop __asm mov eax, 1'),
+        'one behind a label': block.replace('        nop', '        next: mov eax, 1'),
+        'one behind a comment sign': one.replace('data_00030000', 'data_00030000; mov eax, 1'),
+        'no note': one.replace(note, ''),
+        'one note for two': one.replace('}\n', '    __asm nop\n}\n'),
+        'a macro': '#define nop mov eax, 1\n' + one,
+        'another spelling': one.replace('__asm', '_asm'),
+        'a naked function': '__declspec(naked) ' + one,
+    }
+    for what, text in refused.items():
+        assert fake_problems(text, _AssemblyProject), what

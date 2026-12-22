@@ -600,3 +600,37 @@ def test_threads_compiling_the_same_source_do_not_share_a_scratch_file(tmp_path)
     for t in threads: t.join()
     m.forget_digests()
     assert errors == [] and results == [b'OBJ'] * 4
+
+
+def filler_case(tail, ours=b'', row=0, listed=True, code=CODE):
+    """(ok, the build gate's word) for a function retail follows with tail, our object with ours; the row holds row
+    bytes of the tail."""
+    project = new_project({FUNC: len(CODE) + row, CALLEE: 1})
+    project.jump_filler = {FUNC} if listed else set()
+    linked(project, new_object(), unit_for())
+    project.image.write(FUNC + len(CODE), tail)
+    obj = new_object(code=code + ours)
+    blob = bytearray(project.image.read(FUNC, len(CODE)) + ours)
+    if code != CODE:
+        blob[-1 - len(ours)] ^= 1
+    return verdict(project, obj, unit_for()).ok, build_gate.padded_tail(project, project.image, FUNC, FUNC, bytes(blob))
+
+
+def test_an_assemblers_jump_filler_is_left_out_only_for_a_listed_function_and_only_as_that_pattern():
+    # the code ends at +19: jmp to +32 over 11 bytes of fill
+    fill = bytes.fromhex('8da42400000000 8d642400')
+    tail = b'\xeb\x0b' + fill
+    assert len(CODE) == 19 and len(tail) == 13
+    for row in (0, 2):                                       # the row ends before the jmp, or right after it
+        for ours in (b'', b'\x90' * 13):
+            assert filler_case(tail, ours, row) == (True, True), (row, ours)
+        assert not filler_case(tail, b'\x90' * 13, row, listed=False)[0]
+        assert not filler_case(tail, b'\x90' * 14, row)[0]            # past the boundary
+        assert not filler_case(tail, b'\x90\x40', row)[0]             # code of ours after the ret
+        assert not filler_case(b'\xeb\x0a' + fill, b'\x90' * 13, row)[0]     # a jmp somewhere else
+        assert not filler_case(b'\xeb\x0b' + b'\x40' + fill[1:], b'\x90' * 13, row)[0]      # code under the jmp
+        assert filler_case(tail, b'', row, code=CODE[:-1] + b'\xc2') == (False, False)      # the code itself differs
+    # retail 0x14c632: a second jmp to the same boundary among the fill; not one to anywhere else
+    assert filler_case(bytes.fromhex('eb0b 8da42400000000 eb02 8bff'), b'\x90' * 13) == (True, True)
+    assert not filler_case(bytes.fromhex('eb0b 8da42400000000 eb01 8bff'), b'\x90' * 13)[0]
+    assert not filler_case(tail, b'\x90' * 13, 4)[0]          # the row holds more than the jmp

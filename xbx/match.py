@@ -37,7 +37,7 @@ from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 from capstone import x86 as cs_x86
 
 from . import coff, units
-from .pad import is_padding
+from .pad import before_jump_filler, is_padding
 from .toolchain import ToolError
 
 SELECT_NODUPLICATES, SELECT_ANY = 1, 2
@@ -196,9 +196,17 @@ class Matcher:
 
         # the function's own extent: the table's row, then at most padding
         size = row['_size']
+        code = before_jump_filler(self.project, image, unit.addr, size)
+        if code is not None:
+            size, end = code, (unit.addr + code + 15) & ~15
+            v.notes.append(f'the {end - unit.addr - code} bytes of assembler filler after the ret (a jmp over padding) '
+                           'are not compared: [rules] jump_filler in xbx.toml')
+            if primary.size > size and (unit.addr + primary.size > end or not is_padding(primary.data[size:])):
+                v.problems.append(f'size: ours is {primary.size} bytes; after the {size} bytes of code only padding '
+                                  f'up to {end:#x} may follow')
         if primary.size < size:
             v.problems.append(f'size: ours is {primary.size} bytes, retail\'s function is {size}')
-        elif primary.size > size:
+        elif primary.size > size and code is None:
             room = self.next_start(unit.addr)
             if room is not None and unit.addr + primary.size > room:
                 v.problems.append(f'size: ours is {primary.size} bytes and runs into the function at {room:#x} '
@@ -366,7 +374,10 @@ class Matcher:
             # that is padding between functions, not code, so it is not compared
             row = self.project.rows.get(addr)
             size = row['_size'] if row else block.size
-            if size < block.size and is_padding(ours[size:]) and is_padding(retail[size:block.size]):
+            code = before_jump_filler(self.project, image, addr, size) if row else None
+            if code is not None:
+                span = min(code, block.size)
+            elif size < block.size and is_padding(ours[size:]) and is_padding(retail[size:block.size]):
                 span = size
         diffs = [k for k in range(span) if k not in skip and ours[k] != retail[k]]
         if diffs:
