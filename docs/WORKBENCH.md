@@ -45,6 +45,7 @@ one variant at a time; one compile takes a second or two and little memory.
 | `xbx/workbench/mutators.py`, `local_mutations.py`, `permute_lib.py` | source rewrites of a function body: the techniques below as enumerations, and random-sampled mutations |
 | `xbx/workbench/levers.py` | rewrites taken from the levers the jsrf-decomp lanes found by hand |
 | `xbx/workbench/legal.py` | what review accepts: refuses a candidate that adds a banned form |
+| `xbx/workbench/steering.py` | the mutators `--fakematch` adds: one-pass loops, volatile reads and locals, copies |
 | `xbx/workbench/equiv.py` | whether a rewrite does what its start does (symbolic paths: stores, calls, returns) |
 | `xbx/workbench/riders.py` | the sweep for callee bodies that have to be in the same unit |
 | `xbx/workbench/search.py` | beam search over those rewrites; `search-all` over a list |
@@ -218,6 +219,21 @@ therefore in that brace style: carry the change into the unit by hand.
   memset/memcpy counts for `legal.py` as a store to what it fills, and the
   search declares `memset`/`memcpy` before the function when the unit does
   not.
+- `--fakematch` adds the steering mutators of `steering.py`, for a unit that
+  will carry a `// FAKEMATCH:` note. None of them changes what the code does,
+  and `equiv.py` checks that like any other rewrite:
+  - `one_pass_loop`: `for (int pass = 0; pass < 1; pass++)` round one
+    statement or a run of them, or empty before a statement (a block of its
+    own until late; runs also with a flag, `while (!once)`). Made at every
+    statement, not first near the difference: jsrf 178A00, 75D00, CFB40 and
+    1BB410 matched with one, some of them far from what differed.
+  - `volatile_read`: one read of a scalar through `*(T volatile *)&place`,
+    which is then loaded there and shared with no other read (a loop's test in
+    C3860, the first read of an escaped local in 17BC00, one operand of a
+    float sum in B46E0).
+  - `volatile_local`: a local kept in memory (`T *volatile p` for a pointer).
+  - `alias_temp`: a value read through a second local, in one statement or to
+    the end of the block.
 - Each candidate must pass two checks before it is compiled. `legal.py`
   refuses what review would refuse when the candidate has more of it than the
   start: `goto`, `volatile`, inline asm, `naked`, `noinline`, `#pragma`,
@@ -230,7 +246,10 @@ therefore in that brace style: carry the change into the unit by hand.
   stores, the calls with their arguments and the return value; a candidate
   it shows to differ is refused (`refused as not equivalent` in the log).
   Loops are compared as opaque effects except short constant ones, which are
-  unrolled. A body it cannot read is not checked: the log says so at the
+  unrolled, and loops that a flag or a constant ends after one pass, which are
+  their body. `volatile` does not change a value, `*(T *)&x` is x when T is
+  its type, and a call that takes a local's address (or takes it by reference,
+  by the unit's declarations) may write it. A body it cannot read is not checked: the log says so at the
   start, and a MATCH whose body differs from the start's is then reported as
   `MATCH UNCHECKED` (in the `== done` line, the written file's line and
   search-all's summary). Read such a match against the start before using it.

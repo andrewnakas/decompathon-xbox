@@ -17,7 +17,7 @@ read is skipped, never guessed, and the compiler rejects what slips through
 Derived from the h2m workbench of the halo2-decompiled project (GPL-3.0-or-later).
 """
 import collections, functools, random, re
-from . import legal, local_mutations, permute_lib as permute
+from . import equiv, legal, local_mutations, permute_lib as permute
 
 KEYWORDS = permute.KEYWORDS | {'sizeof', 'static_cast', 'reinterpret_cast', 'const_cast'}
 JUMP = re.compile(r'^(return\b|continue\s*;|break\s*;|goto\b|throw\b)')
@@ -86,6 +86,7 @@ class Ctx:
         self.context = permute.function_context(text, s, folders)
         self.rng = random.Random(seed)
         self._types = {}
+        self._refs = {}
 
     def types(self, body):
         if body not in self._types:
@@ -96,6 +97,12 @@ class Ctx:
             except Exception:  # noqa: BLE001
                 self._types[body] = {}
         return self._types[body]
+
+    def refs(self, name):
+        """Positions of the parameters the function called name takes by reference and may write."""
+        if name not in self._refs:
+            self._refs[name] = equiv.ref_params(self.context.text, name)
+        return self._refs[name]
 
     def etype(self, expr, body):
         try:
@@ -349,8 +356,8 @@ def for_scoped(line, expr):
     return bool(d) and permute._is_declaration(d) and d.group('name') in roots(expr)
 
 
-DECL = re.compile(r'^(?P<ind>[ \t]*)(?P<type>(?:(?:const|unsigned|signed|struct|class)\s+)*[A-Za-z_]\w*(?:::\w+)*'
-                  r'(?:\s+(?:const|long|short|int|char))*(?:\s*[\*&]\s*(?:const\b)?)*)\s*\b(?P<name>[A-Za-z_]\w*)'
+DECL = re.compile(r'^(?P<ind>[ \t]*)(?P<type>(?:(?:const|volatile|unsigned|signed|struct|class)\s+)*[A-Za-z_]\w*(?:::\w+)*'
+                  r'(?:\s+(?:const|long|short|int|char))*(?:\s*[\*&]\s*(?:const\b|volatile\b)?)*)\s*\b(?P<name>[A-Za-z_]\w*)'
                   r'\s*(?P<init>=\s*[^;]+|\([^;]*\))?\s*;\s*(?://.*)?$')
 
 
@@ -1034,8 +1041,7 @@ ENUMERATED = [t1_inplace, t2_byref, t4_decl_move, t4_arg_local, t4_member_local,
 # bare blocks and redundant parentheses are refused by review (legal.py): not sampled
 BANNED = {'mut_wrap_block', 'mut_parenthesise'}
 ALL = ENUMERATED + [sampled(f) for f in SAMPLED if f.__name__ not in BANNED]
-STEERING = [sampled(f) for f in local_mutations.STEERING_MUTATIONS]   # added by `xbx search --fakematch`
-NAMES = {f.__name__: f for f in ALL + STEERING}
+NAMES = {f.__name__: f for f in ALL}      # and steering.STEERING with `xbx search --fakematch`
 
 # prior weight per mutator for each diagnosed class (classify.diagnose); default 1
 CLASS_WEIGHTS = {

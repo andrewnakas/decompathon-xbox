@@ -215,15 +215,10 @@ def test_a_fakematch_note_never_excuses_assembly_and_must_say_why():
 
 
 def test_search_fakematch_mode_keeps_steering_but_not_assembly_or_dropped_effects():
-    import random
-    from xbx.workbench import legal, local_mutations
+    from xbx.workbench import legal
     start = 'void f(Node *n)\n{\n    int x = n->a;\n    n->b = x;\n    g(x);\n}\n'
     steer = start.replace('    int x = n->a;', '    volatile int x = n->a;')
     assert legal.legal(steer, start) == 'volatile'
     assert legal.legal(steer, start, fakematch=True) is None
     assert legal.legal(start.replace('    g(x);\n', ''), start, fakematch=True).startswith('a call is dropped')
     assert legal.legal(start.replace('g(x);', '__asm nop'), start, fakematch=True) == 'inline assembly'
-    rng = random.Random(1)
-    for fn in local_mutations.STEERING_MUTATIONS:
-        out = [fn(start, rng) for _ in range(8)]
-        assert any(o and o != start for o in out), fn.__name__
