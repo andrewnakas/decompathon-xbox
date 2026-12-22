@@ -2,6 +2,7 @@
 replaced by a scoring function over the text. No game file, no compiler."""
 import difflib
 import os
+import re
 import struct
 import time
 import types
@@ -193,7 +194,7 @@ def test_search_works_on_the_body_with_its_braces_on_their_own_lines(bench):
 def test_search_learns_mutator_rates_from_the_ledger(bench):
     search.Search(ADDR, seconds=60, beam=4, seed=1, only={'loop_forms', 't2_byref'}, log=lambda l: None).run()
     rates = search.ledger_rates()
-    assert set(rates) <= {'loop_forms', 't2_byref', 'ablate', 'start'}
+    assert set(rates) <= {'loop_forms', 't2_byref', 'ablate', 'start', 'pair'}
     assert rates['loop_forms'][0] >= 1 and rates['loop_forms'][1] >= 1      # tried, and improved its parent
     # a second search starts from the ledger: nothing it already scored is scored again
     before = len(bench.scored)
@@ -413,3 +414,42 @@ def test_a_search_keeps_a_bounded_number_of_states_and_candidates(bench, monkeyp
     assert kept == states[:2] and len(s.pool) == 5
     assert all(x.pending for x in kept) and all(x.pending is None for x in states[2:5])
     assert s.neighbours(states[5])                # made again when it comes back
+
+
+THREE = {'loop_forms', 't2_byref', 't11_constref'}
+
+
+def test_pairs_put_two_mutations_on_a_candidate_before_it_is_scored(bench):
+    s = search.Search(ADDR, seconds=60, beam=4, seed=1, only=THREE, log=lambda l: None, pairs=1)
+    best = s.run()
+    assert best.body == bench.target
+    notes = [note for origin, note in bench.scored if origin == 'search:pair']
+    assert notes and all(re.match(r'\w+: .*; \w+: ', n) for n in notes)
+    bench.scored.clear()
+    single = search.Search(ADDR, seconds=60, beam=4, seed=1, only=THREE, log=lambda l: None, pairs=0)
+    single.run()
+    assert not single.tries['pair']
+
+
+def test_a_restart_draws_from_states_that_score_differently(bench):
+    s = search.Search(ADDR, seconds=60, beam=2, seed=0, only=THREE, log=lambda l: None)
+    start = s.begin()
+    vectors = [dict(match=0, lock=d, dist=d, sem=0, frame=0, first=0, problems=[]) for d in (1, 1, 1, 1, 2, 3)]
+    made = [s.admit(s.body0 + ' ' * (k + 1), v, start, 'x') for k, v in enumerate(vectors)]
+    assert {x.v['dist'] for x in s.beam()} == {1}
+    s.restart()
+    beam = s.beam()
+    assert s.current == 1 and len(beam) == 2 and len({x.v['dist'] for x in beam}) == 2
+    child = s.admit(s.body0 + '\n\n', vectors[-1], beam[0], 'y')
+    assert child.start == 1 and made[0].start in (0, 1)
+    s.restart()                                      # and every second time from all of them again
+    assert s.current == 0 and {x.v['dist'] for x in s.beam()} == {1}
+
+
+def test_a_stalled_search_starts_again(bench, monkeypatch):
+    lines = []
+    monkeypatch.setattr(scorer, 'score_text', lambda addr, text, origin='manual', note='', parent=None, keep=True: dict(
+        match=0, lock=9, dist=9, sem=9, frame=0, first=4, problems=['code differs']))
+    s = search.Search(ADDR, seconds=2, beam=2, seed=1, only=THREE, log=lines.append, stall=5)
+    assert not s.run().v['match']
+    assert s.starts and any('started again' in l for l in lines)

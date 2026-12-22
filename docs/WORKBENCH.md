@@ -293,6 +293,12 @@ therefore in that brace style: carry the change into the unit by hand.
 - Mutators start from priors taken from `xbx mine` over the jsrf-decomp
   ledgers (statement order, declaration moves, compare flips and operand
   swaps came with the most matches on their own).
+- `--pairs P` (0.3): that share of the candidates gets a second rewrite before
+  it is scored, for a match two steps away whose first step alone looks worse.
+- `--stall N` (400): after N candidates without a gain the search goes on from
+  a few states that score differently from each other, anywhere in the better
+  half of what it has seen, and after the next N from all of them again.
+- The rewrites of a state are made one mutator at a time, when drawn.
 - Candidates that change a line whose code differs are drawn first: a second
   compile with `/FAsc` gives each source line's offsets, and the differing
   regions of the aligned listings (code before any switch table) name the

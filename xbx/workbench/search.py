@@ -24,6 +24,8 @@ SEARCH_TOOL_TIMEOUT = 30  # seconds one compiler run may take during a search (X
 CHECK_SECONDS = 5          # one equivalence check may take this long; a start that needs more is searched unchecked
 POOL = 4000                # states kept; past it the best quarter stays (a long search compiles tens of thousands)
 PENDING_BYTES = 100 << 20  # text of candidates made and not yet drawn; past it only the beam keeps its own
+PAIRS = 0.3                # share of the candidates that get a second mutation before they are scored
+STALL = 400                # candidates scored without a gain before the search starts again from other states
 FINAL_SECONDS = 60         # ... and the check of the MATCH it ends with
 NEAR_CALLS_MIN = 4         # fewer differing instructions than this are next to some call in most functions
 NUMBERS = ('match', 'lock', 'dist', 'sem', 'frame', 'first')
@@ -46,13 +48,14 @@ PRIORS = dict(swap_stores=3.0, up_reorder=1.5, up_move_statement=1.5, up_reorder
 
 class State:
     __slots__ = ('body', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'exhausted',
-                 'targets', 'unmade')
+                 'targets', 'unmade', 'start')
 
     def __init__(self, body, digest, v, flags, path, order):
         self.body, self.hash, self.v = body, digest, v
         self.key = metrics.key(v)
         self.flags, self.path, self.order = flags, path, order
         self.expanded, self.pending, self.exhausted = 0, None, False
+        self.start = 0                       # the restart it descends from (Search.restart), 0 the first
         self.targets = None       # body lines whose code differs from retail's (Search.targets)
         self.unmade = []          # mutators whose candidates are not made yet (Search.neighbours)
 
@@ -103,7 +106,11 @@ def ledger_rates():
 
 
 class Search:
-    def __init__(self, addr, start=None, seconds=1200, beam=6, seed=0, only=None, log=print, also=(), ancestors=0):
+    def __init__(self, addr, start=None, seconds=1200, beam=6, seed=0, only=None, log=print, also=(), ancestors=0,
+                 pairs=None, stall=None):
+        self.pairs = PAIRS if pairs is None else pairs
+        self.stall = STALL if stall is None else stall      # 0: one mutation a candidate; never start again
+        self.starts, self.current = 0, 0            # restarts made; the one the beam is drawn from (0: all states)
         self.addr, self.seconds, self.width = addr, seconds, beam
         self.also, self.ancestors = list(also), ancestors
         self.project, compiler, _ = scorer.session()
@@ -261,6 +268,7 @@ class Search:
     def admit(self, body, v, parent, note):
         _, flags = mutators.policy(body, self.body0, self.facts.parameters)
         st = State(body, scorer.digest(self.full(body)), v, flags, (parent.path if parent else []) + ([note] if note else []), next(self.counter))
+        st.start = parent.start if parent else 0
         self.compiled += st.hash not in self.pool
         self.pool.setdefault(st.hash, st)
         return self.pool[st.hash]
@@ -323,36 +331,32 @@ class Search:
         return bool(self.deadline) and time.time() > self.deadline
 
     def neighbours(self, st):
-        """st's candidates by mutator, made once per state. When the time limit passes part way
-        (a long body makes some mutators slow), the rest are made by a later call."""
-        if st.pending is None or st.unmade:
-            if st.pending is None:
-                st.pending = {}
-                st.unmade = [m for m in self.mutators if self.w.get(m.__name__, 0) > 0]
-            targets = self.targets(st)
-            lines = st.body.split('\n')
-            while st.unmade:
-                if self.late():
-                    break
-                m = st.unmade.pop(0)
-                try:
-                    cands = m(st.body, self.cx)
-                except Exception:  # noqa: BLE001  (text the model cannot read)
-                    cands = []
-                keep = []
-                for body, note, _ in cands:
-                    if body == st.body:
-                        continue
-                    reason, _ = mutators.policy(body, self.body0, self.facts.parameters)
-                    if reason:
-                        continue
-                    keep.append((body, note))
-                self.rng.shuffle(keep)
-                if targets and m.__name__ not in steering.ANYWHERE:     # candidates that change a line of a differing region are drawn first (pop takes the end)
-                    keep.sort(key=lambda bn: self.touches(lines, bn[0].split('\n'), targets))
-                if keep:
-                    st.pending[m.__name__] = keep
+        """st's candidates by mutator, all of them (draw makes one mutator's at a time)."""
+        self.open(st)
+        while st.unmade and not self.late():
+            self.make(st, st.unmade[0])
         return st.pending
+
+    def open(self, st):
+        if st.pending is None:
+            st.pending, st.unmade = {}, [m for m in self.mutators if self.w.get(m.__name__, 0) > 0]
+
+    def make(self, st, m):
+        """The candidates mutator m makes of st, put in its pending ones: on a long body all mutators together
+        take many seconds, so each runs when it is first drawn."""
+        st.unmade.remove(m)
+        try:
+            cands = m(st.body, self.cx)
+        except Exception:  # noqa: BLE001  (text the model cannot read)
+            cands = []
+        keep = [(body, note) for body, note, _ in cands if body != st.body]
+        self.rng.shuffle(keep)
+        targets = self.targets(st)
+        if targets and m.__name__ not in steering.ANYWHERE:     # candidates that change a line of a differing region are drawn first (pop takes the end)
+            lines = st.body.split('\n')
+            keep.sort(key=lambda bn: self.touches(lines, bn[0].split('\n'), targets))
+        if keep:
+            st.pending[m.__name__] = keep
 
     def same(self, body, near=None):
         """Whether equiv shows body to do what the start does, within CHECK_SECONDS and the search's time limit.
@@ -378,13 +382,17 @@ class Search:
     def draw(self, st):
         """A candidate of st not seen before, or None: st is then exhausted, unless the time
         limit passed (the candidates are checked one at a time, each against the limit)."""
-        pend = self.neighbours(st)
-        while pend:
+        self.open(st)
+        pend, unmade = st.pending, {m.__name__: m for m in st.unmade}
+        while pend or unmade:
             if self.late():
                 return None
-            names = list(pend)
+            names = list(pend) + list(unmade)
             # diminishing returns: a mutator that keeps producing neutral moves gives way
             name = self.rng.choices(names, [self.w[n] / (1 + self.tries[n] / 300) ** 0.5 for n in names])[0]
+            if name in unmade:
+                self.make(st, unmade.pop(name))
+                continue
             body, note = pend[name].pop()
             if not pend[name]:
                 del pend[name]
@@ -392,18 +400,18 @@ class Search:
             if h in self.seen:
                 continue
             self.seen.add(h)
+            if mutators.policy(body, self.body0, self.facts.parameters)[0]:
+                continue
             if not self.same(body, st.body) and self.checked:
                 self.refused[name] += 1
                 continue
             return body, name, note
-        if self.late() or st.unmade:
-            return None
         st.exhausted = True
         return None
 
     def beam(self):
         live = sorted(self.pool.values(), key=lambda s: (s.key, len(s.flags), len(s.path), s.order))
-        beam = [s for s in live if not s.exhausted][:self.width]
+        beam = [s for s in live if not s.exhausted and (not self.current or s.start == self.current)][:self.width]
         if len(live) > POOL:
             self.pool = {s.hash: s for s in live[:POOL // 4] + beam}
         if sum(len(b) for s in live if s.pending for c in s.pending.values() for b, _ in c) > PENDING_BYTES:
@@ -411,6 +419,47 @@ class Search:
                 if s not in beam:         # what was drawn is in `seen`: the rest can be made again
                     s.pending, s.unmade = None, []
         return beam
+
+    def second(self, body, name, note):
+        """A drawn candidate with one more mutation on it, for the matches two steps away whose first step alone
+        looks worse than the start. The candidate itself when none is found quickly."""
+        live = [m for m in self.mutators if self.w.get(m.__name__, 0) > 0]
+        for m in self.rng.choices(live, [self.w[m.__name__] for m in live], k=2):
+            if self.late():
+                break
+            try:
+                cands = m(body, self.cx)
+            except Exception:  # noqa: BLE001
+                continue
+            for new, more, _ in self.rng.sample(cands, min(len(cands), 3)):
+                if new == body or mutators.policy(new, self.body0, self.facts.parameters)[0]:
+                    continue
+                h = scorer.digest(self.full(new))
+                if h in self.seen or not self.same(new, body) and self.checked:
+                    continue
+                self.seen.add(h)
+                self.seen.discard(scorer.digest(self.full(body)))       # it was not scored: others may make it
+                return new, 'pair', f'{name}: {note}; {m.__name__}: {more}'
+        return body, name, note
+
+    def restart(self):
+        """Draw from other states: every second time from all of them again, else from a few that differ from
+        each other in what they score, taken anywhere in the better half of the pool."""
+        self.starts += 1
+        if self.current:
+            self.current = 0
+            return
+        kinds = {}
+        for s in sorted(self.pool.values(), key=lambda s: (s.key, s.order)):
+            if not s.exhausted:
+                kinds.setdefault(tuple(s.v.get(n) for n in NUMBERS), []).append(s)
+        kinds = list(kinds.values())
+        kinds = kinds[:max(self.width, len(kinds) // 2)]
+        if not kinds:
+            return
+        self.current = self.starts
+        for group in self.rng.sample(kinds, min(self.width, len(kinds))):
+            self.rng.choice(group).start = self.current
 
     # ---------------------------------------------------------------- ablation
     def ablate(self, st):
@@ -602,8 +651,15 @@ class Search:
             if st.key < best.key and not st.flags:
                 best = st
                 self.write(st, start)
+        gained, near = self.compiles, {}             # when a gain was last made; the best key of each restart
         while time.time() < self.deadline and not best.v.get('match'):
+            if self.stall and self.compiles - gained >= self.stall:
+                self.restart()
+                gained = self.compiles
             beam = self.beam()
+            if not beam and self.current:
+                self.restart()
+                continue
             if not beam:
                 self.log('   neighbourhood exhausted')
                 break
@@ -618,6 +674,8 @@ class Search:
                         break
                     st = self.rng.choices([s for s, _ in live], [w for _, w in live])[0]
                     got = self.draw(st)
+                    if got and self.pairs and self.rng.random() < self.pairs:
+                        got = self.second(*got)
                     if got:
                         st.expanded += 1
                         items.append((got[0], st, got[1], got[2]))
@@ -632,6 +690,9 @@ class Search:
                 st = self.admit(body, v, parent, f'{mut}: {note}')
                 if st.key < parent.key:
                     self.wins[mut] += 1
+                if st.start not in near or st.key < near[st.start]:
+                    near[st.start] = st.key
+                    gained = self.compiles
                 if not st.flags and st.v['lock'] < lowest.v['lock'] and st.key >= best.key:
                     lowest = st     # the lockstep count, even when dist is not the best
                     self.write(st, start, 'lock')
@@ -649,6 +710,8 @@ class Search:
         self.check_match(best)
         self.log(f'== done {self.addr:08X}: start {fmt(start.v)} -> best {self.show(best)} in {time.time() - t0:.0f}s, '
                  f'{self.compiles} candidates scored (ledger hits included), {self.compiled} distinct states that compiled')
+        if self.starts:
+            self.log(f'   started again {self.starts} times after {self.stall} candidates without a gain')
         self.log('   per mutator (tried/compile errors/improved the parent): ' + ' '.join(
             f'{n}={self.tries[n]}/{self.errors[n]}/{self.wins[n]}' for n in sorted(self.tries, key=lambda n: -self.tries[n])))
         if self.refused:
