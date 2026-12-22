@@ -293,6 +293,11 @@ therefore in that brace style: carry the change into the unit by hand.
 - Mutators start from priors taken from `xbx mine` over the jsrf-decomp
   ledgers (statement order, declaration moves, compare flips and operand
   swaps came with the most matches on their own).
+- With `--fakematch` the start, and each state that beats the ones before, is
+  first swept: every steering candidate that changes a line whose code differs
+  is scored (up to 400), and only then are candidates drawn at random.
+- `drop_parens`: `x = (a + b);` without the outer parentheses, which can change
+  the order of the operands (0xC8500).
 - `--pairs P` (0.3): that share of the candidates gets a second rewrite before
   it is scored, for a match two steps away whose first step alone looks worse.
 - `--stall N` (400): after N candidates without a gain the search goes on from

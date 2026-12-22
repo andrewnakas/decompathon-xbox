@@ -1140,8 +1140,32 @@ def sampled(fn, samples=6):
     return run
 
 
+OUTER = re.compile(r'(?:[^=;"\']*[^=;"\'<>!]=\s*|\s*return\s*)\(')
+
+
+def drop_parens(body, cx):
+    """`x = (a + b);` and `return (a + b);` without the parentheses round the whole value: the compiler may order
+    the operands of a sum in parentheses another way."""
+    lines, out = body.split('\n'), []
+    for i, l in enumerate(lines):
+        c = code(l).rstrip()
+        m = OUTER.match(c)
+        if not m or not c.endswith(');'):
+            continue
+        depth = 0
+        for k in range(m.end() - 1, len(c)):
+            depth += (c[k] == '(') - (c[k] == ')')
+            if not depth:
+                break
+        inside = l[m.end():k]
+        if k == len(c) - 2 and inside.strip() and not re.search(r',', c[m.end():k]):
+            new = l[:m.end() - 1] + (' ' if c[:m.end() - 1].endswith('return') else '') + inside + l[k + 1:]
+            out.append(('\n'.join(lines[:i] + [new] + lines[i + 1:]), f'no parentheses round the value at line {i}', ()))
+    return out
+
+
 ENUMERATED = [t1_inplace, t2_byref, t2_address, update_to_local, local_to_update, static_order.static_order, t4_decl_move, t4_arg_local, t4_member_local, t5_tail_dup, t7_base,
-              t9_width, t11_constref, t11_member_alias, sse_splat, loop_forms, loop_cursor]
+              t9_width, t11_constref, t11_member_alias, sse_splat, loop_forms, loop_cursor, drop_parens]
 # bare blocks and redundant parentheses are refused by review (legal.py): not sampled
 BANNED = {'mut_wrap_block', 'mut_parenthesise'}
 ALL = ENUMERATED + [sampled(f) for f in SAMPLED if f.__name__ not in BANNED]

@@ -26,6 +26,7 @@ POOL = 4000                # states kept; past it the best quarter stays (a long
 PENDING_BYTES = 100 << 20  # text of candidates made and not yet drawn; past it only the beam keeps its own
 PAIRS = 0.3                # share of the candidates that get a second mutation before they are scored
 STALL = 400                # candidates scored without a gain before the search starts again from other states
+SWEEP = 400                # candidates of one state scored before any is drawn at random (Search.sweep)
 FINAL_SECONDS = 60         # ... and the check of the MATCH it ends with
 NEAR_CALLS_MIN = 4         # fewer differing instructions than this are next to some call in most functions
 NUMBERS = ('match', 'lock', 'dist', 'sem', 'frame', 'first')
@@ -47,7 +48,7 @@ PRIORS = dict(swap_stores=3.0, up_reorder=1.5, up_move_statement=1.5, up_reorder
 
 
 class State:
-    __slots__ = ('body', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'exhausted',
+    __slots__ = ('body', 'hash', 'v', 'key', 'flags', 'path', 'order', 'expanded', 'pending', 'sweep', 'exhausted',
                  'targets', 'unmade', 'start')
 
     def __init__(self, body, digest, v, flags, path, order):
@@ -56,6 +57,7 @@ class State:
         self.flags, self.path, self.order = flags, path, order
         self.expanded, self.pending, self.exhausted = 0, None, False
         self.start = 0                       # the restart it descends from (Search.restart), 0 the first
+        self.sweep = None         # candidates to score before any other (Search.sweep)
         self.targets = None       # body lines whose code differs from retail's (Search.targets)
         self.unmade = []          # mutators whose candidates are not made yet (Search.neighbours)
 
@@ -112,6 +114,7 @@ class Search:
                  pairs=None, stall=None):
         self.pairs = PAIRS if pairs is None else pairs
         self.stall = STALL if stall is None else stall      # 0: one mutation a candidate; never start again
+        self.swept = None                           # the key of the best state swept so far
         self.starts, self.current = 0, 0            # restarts made; the one the beam is drawn from (0: all states)
         self.addr, self.seconds, self.width = addr, seconds, beam
         self.also, self.ancestors = list(also), ancestors
@@ -381,10 +384,39 @@ class Search:
         self.proven.add(hash(body))
         return True
 
+    def sweep(self, st):
+        """The steering candidates (and dropped parentheses) that change a line whose code differs, all of them, a
+        mutator's turn at a time: few enough to score before drawing, and a match often needs one of them. Only for
+        the start and for each state that beats the ones swept before."""
+        if not mutators.FAKEMATCH or self.swept is not None and st.key >= self.swept:
+            return []
+        self.swept = st.key
+        lines, targets = st.body.split('\n'), self.targets(st)
+        rows = []
+        for m in self.mutators:
+            if m not in steering.STEERING and m is not mutators.drop_parens or not self.w.get(m.__name__, 0) > 0:
+                continue
+            try:
+                cands = m(st.body, self.cx)
+            except Exception:  # noqa: BLE001  (text the model cannot read)
+                continue
+            row = [(b, m.__name__, note) for b, note, _ in cands
+                   if b != st.body and (not targets or self.touches(lines, b.split('\n'), targets))]
+            self.rng.shuffle(row)
+            rows.append(row)
+        out = [c for turn in itertools.zip_longest(*rows) for c in turn if c]
+        return out[:SWEEP][::-1]            # pop takes the end
+
     def draw(self, st):
         """A candidate of st not seen before, or None: st is then exhausted, unless the time
         limit passed (the candidates are checked one at a time, each against the limit)."""
         self.open(st)
+        if st.sweep is None:
+            st.sweep = self.sweep(st)
+        while st.sweep and not self.late():
+            body, name, note = st.sweep.pop()
+            if self.fresh(body, st, name):
+                return body, name, note
         pend, unmade = st.pending, {m.__name__: m for m in st.unmade}
         while pend or unmade:
             if self.late():
@@ -398,18 +430,24 @@ class Search:
             body, note = pend[name].pop()
             if not pend[name]:
                 del pend[name]
-            h = scorer.digest(self.full(body))
-            if h in self.seen:
-                continue
-            self.seen.add(h)
-            if mutators.policy(body, self.body0, self.facts.parameters)[0]:
-                continue
-            if not self.same(body, st.body) and self.checked:
-                self.refused[name] += 1
-                continue
-            return body, name, note
+            if self.fresh(body, st, name):
+                return body, name, note
         st.exhausted = True
         return None
+
+    def fresh(self, body, st, name):
+        """Whether a candidate made from st is to be scored: not seen before, within the text rules, and shown to do
+        what the start does."""
+        h = scorer.digest(self.full(body))
+        if h in self.seen:
+            return False
+        self.seen.add(h)
+        if mutators.policy(body, self.body0, self.facts.parameters)[0]:
+            return False
+        if not self.same(body, st.body) and self.checked:
+            self.refused[name] += 1
+            return False
+        return True
 
     def beam(self):
         live = sorted(self.pool.values(), key=lambda s: (s.key, len(s.flags), len(s.path), s.order))
@@ -675,8 +713,9 @@ class Search:
                     if not live:
                         break
                     st = self.rng.choices([s for s, _ in live], [w for _, w in live])[0]
+                    swept = bool(st.sweep)
                     got = self.draw(st)
-                    if got and self.pairs and self.rng.random() < self.pairs:
+                    if got and self.pairs and not swept and not st.sweep and self.rng.random() < self.pairs:
                         got = self.second(*got)
                     if got:
                         st.expanded += 1

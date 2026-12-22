@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from xbx.workbench import cli, ledger, mutators, scorer, search
+from xbx.workbench import cli, ledger, mutators, scorer, search, steering
 
 ADDR = 0x11070
 BASE = 0x11070
@@ -453,3 +453,23 @@ def test_a_stalled_search_starts_again(bench, monkeypatch):
     s = search.Search(ADDR, seconds=2, beam=2, seed=1, only=THREE, log=lines.append, stall=5)
     assert not s.run().v['match']
     assert s.starts and any('started again' in l for l in lines)
+
+
+def test_the_start_is_swept_before_anything_is_drawn(bench, monkeypatch):
+    monkeypatch.setattr(mutators, 'FAKEMATCH', True)
+    s = search.Search(ADDR, seconds=60, beam=2, seed=0, log=lambda l: None, pairs=0)
+    st = s.begin()
+    s.w = s.weights(st)
+    want = s.sweep(st)
+    assert want and {n for _, n, _ in want} <= {m.__name__ for m in steering.STEERING} | {'drop_parens'}
+    targets, lines = s.targets(st), st.body.split('\n')
+    assert not targets or all(s.touches(lines, b.split('\n'), targets) for b, _, _ in want)
+    s.swept = None
+    got = []
+    while st.sweep is None or st.sweep:
+        got.append(s.draw(st)[1])
+    assert set(got) <= {n for _, n, _ in want} and len(got) <= len(want)
+    assert s.sweep(st) == []                                    # only a state that beats it is swept again
+    monkeypatch.setattr(mutators, 'FAKEMATCH', False)
+    s.swept = None
+    assert s.sweep(st) == []

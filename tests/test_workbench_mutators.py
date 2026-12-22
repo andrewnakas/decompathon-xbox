@@ -235,3 +235,13 @@ def test_move_statement_reads_each_line_s_control_once(monkeypatch):
     out = permute_lib.mut_move_statement(body, random.Random(0))
     assert out and out != body and sorted(out.split('\n')) == sorted(body.split('\n'))
     assert len(calls) <= 200
+
+
+def test_drop_parens_takes_only_the_ones_round_the_whole_value():
+    body = '\n'.join(['', '    x = (a + b);', '    y = (a + b) * (c + d);', '    p->y = (int)(a);', '    if (x == (a + b))',
+                      '        return (a - b);', '    z = (a, b);', '    w += (a * b);    // sum', ''])
+    out = {n: b.split('\n') for b, n, _ in mutators.drop_parens(body, None)}
+    assert sorted(int(n.split()[-1]) for n in out) == [1, 5, 7]
+    assert out['no parentheses round the value at line 1'][1] == '    x = a + b;'
+    assert out['no parentheses round the value at line 5'][5] == '        return a - b;'
+    assert out['no parentheses round the value at line 7'][7] == '    w += a * b;    // sum'
