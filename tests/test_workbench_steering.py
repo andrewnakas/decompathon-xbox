@@ -36,15 +36,38 @@ int func_00011070(Item *item, int count, float scale)
 }
 '''
 BODY = mutators.body_of(UNIT, ADDR)
+FLOATS = '''struct Item {
+    int kind;
+    float weight;
+    Item *next;
+};
+
+extern float data_00022000[4];
+void __stdcall func_0001AAC0(Item *item, float weight, int kind);
+float func_0001AAD0(float weight);
+
+void func_00011070(Item *item, float scale, int index)
+{
+    float weight = item->weight;
+    volatile int kind = item->kind;
+    item->next->weight = weight;
+    func_0001AAC0(item, scale, kind);
+    if (weight + item->weight < data_00022000[index])
+    {
+        item->weight = func_0001AAD0(weight) + scale * weight;
+    }
+    item->kind = kind + 1;
+}
+'''
 
 
-def context():
-    return mutators.Ctx(ADDR, UNIT)
+def context(text=UNIT):
+    return mutators.Ctx(ADDR, text)
 
 
-def facts():
-    cx = context()
-    return equiv.Facts({}, lambda t: cx.etype(t, BODY))
+def facts(text=UNIT):
+    cx, body = context(text), mutators.body_of(text, ADDR)
+    return equiv.Facts({}, lambda t: cx.etype(t, body), cx.refs, cx.prototype)
 
 
 def same(a, b):
@@ -53,13 +76,16 @@ def same(a, b):
 
 @pytest.mark.parametrize('mutator', steering.STEERING, ids=lambda f: f.__name__)
 def test_what_a_steering_mutator_writes_is_equivalent_and_only_legal_with_fakematch(mutator):
-    out = mutator(BODY, context())
-    assert out
-    for body, note, _ in out:
-        assert same(BODY, body) is True, (note, body)
-        assert legal.legal(body, BODY, fakematch=True) is None, note
-        mutators.Model(body)
-        assert not re.search(r'\)[ \t]*\{|\bdo[ \t]*\{', body), 'braces stand on lines of their own'
+    made = 0
+    for text in (UNIT, FLOATS):
+        start = mutators.body_of(text, ADDR)
+        for body, note, _ in mutator(start, context(text)):
+            made += 1
+            assert equiv.equivalent(start, body, facts=facts(text))[0] is True, (note, body)
+            assert legal.legal(body, start, fakematch=True) is None, note
+            mutators.Model(body)
+            assert not re.search(r'\)[ \t]*\{|\bdo[ \t]*\{', body), 'braces stand on lines of their own'
+    assert made
 
 
 def test_volatile_goes_on_the_variable_not_on_what_it_points_to():
@@ -232,3 +258,66 @@ def test_equiv_tells_paths_of_many_conditions_apart():
             + f'    if ({last})\n    {{\n        return 1;\n    }}\n    return 2;\n'
     assert equiv.equivalent(body('b'), body('b != 0'))[0] is True
     assert equiv.equivalent(body('b'), body('!b'))[0] is False
+
+
+# ---------------------------------------------------------------- slots, pairs and bits
+
+def made(mutator, text=FLOATS):
+    return {note: body for body, note, _ in mutator(mutators.body_of(text, ADDR), context(text))}
+
+
+def test_a_parameter_loaded_from_its_slot_at_entry():
+    out = made(steering.slot_copy)
+    assert set(out) == {f'{x} loaded from its slot at entry' for x in ('item', 'scale', 'index')}
+    body = out['item loaded from its slot at entry'].split('\n')
+    assert body[1] == '    Item *item_slot = *(Item *volatile *)&item;'
+    assert not re.search(r'\bitem\b', '\n'.join(body[2:]))
+    assert 'float scale_slot = *(volatile float *)&scale;' in out['scale loaded from its slot at entry']
+
+
+def test_two_volatile_reads_in_one_statement():
+    out = made(steering.volatile_pair)
+    assert any('*(volatile float *)&weight + *(volatile float *)&item->weight <' in b for b in out.values())
+    assert any('&data_00022000[*(volatile int *)&index]' not in b for b in out.values())
+    twice = FLOATS.replace('scale * weight', 'scale * scale')
+    assert any('*(volatile float *)&scale * *(volatile float *)&scale' in b for b in made(steering.volatile_pair, twice).values())
+
+
+def test_a_plain_read_round_a_volatile_local():
+    out = made(steering.plain_read)
+    assert any('func_0001AAC0(item, scale, *(int *)&kind);' in b for b in out.values())
+    assert any('float *volatile' not in b and 'volatile float weight' in b and '= *(float *)&weight;' in b for b in out.values())
+
+
+def test_a_float_moved_as_its_bits():
+    out = made(steering.float_bits)
+    assert any('    float weight;\n    *(int *)&weight = *(int *)&item->weight;' in b for b in out.values())
+    assert any('*(int *)&item->next->weight = *(int *)&weight;' in b for b in out.values())
+    assert any('((void (__stdcall *)(Item *, int, int))func_0001AAC0)(item, *(int *)&scale, kind);' in b for b in out.values())
+    assert any('((float (*)(int))func_0001AAD0)(*(int *)&weight)' in b for b in out.values())
+
+
+def test_equiv_reads_a_function_called_as_another_type_only_when_the_slots_agree():
+    start = mutators.body_of(FLOATS, ADDR)
+    call = 'func_0001AAC0(item, scale, kind);'
+
+    def against(new):
+        assert call in start
+        return equiv.equivalent(start, start.replace(call, new), facts=facts(FLOATS))[0]
+    good = '((void (__stdcall *)(Item *, int, int))func_0001AAC0)(item, *(int *)&scale, kind);'
+    assert against(good) is True
+    for bad in (good.replace('*(int *)&scale', 'scale'),                    # converted, not its bits
+                good.replace('*(int *)&scale', '(int)scale'),
+                good.replace('*(int *)&scale', '*(int *)&weight'),
+                good.replace('__stdcall ', ''), good.replace('void (', 'int ('),
+                good.replace('int, int', 'short, int'), good.replace('Item *, int, int', 'Item *, int'),
+                good.replace('func_0001AAC0', 'func_0001AAD0')):
+        assert against(bad) is not True, bad
+
+
+def test_the_prototype_of_a_free_function():
+    text = ('extern "C" int __cdecl f(const Thing *a, unsigned int, float x);\nstruct S { int g(int); };\n'
+            'void h(int);\nvoid h(float);\nvoid k()\n{\n    return f(a, b, c);\n}\n')
+    assert equiv.prototype(text, 'f') == ('int', '__cdecl', ('const Thing *', 'unsigned int', 'float'))
+    assert equiv.prototype(text, 'k') == ('void', '', ())
+    assert equiv.prototype(text, 'g') is None and equiv.prototype(text, 'h') is None and equiv.prototype(text, 'z') is None

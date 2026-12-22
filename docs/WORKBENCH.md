@@ -232,6 +232,15 @@ therefore in that brace style: carry the change into the unit by hand.
     C3860, the first read of an escaped local in 17BC00, one operand of a
     float sum in B46E0).
   - `volatile_local`: a local kept in memory (`T *volatile p` for a pointer).
+  - `volatile_pair`: two volatile reads in one statement, of two places or of
+    one place it reads twice.
+  - `slot_copy`: a parameter loaded once, at entry, into a local that takes
+    its place (`T x_slot = *(T volatile *)&x;`).
+  - `plain_read`: one read of a volatile local that goes round its volatile
+    (`*(T *)&x`), alone or together with making the local volatile.
+  - `float_bits`: a float copied or passed as its bit pattern. A function is
+    called by the type that takes an int there (`((void (*)(int))f)(*(int
+    *)&x)`), so its declaration stays as it is.
   - `alias_temp`: a value read through a second local, in one statement or to
     the end of the block.
 - Each candidate must pass two checks before it is compiled. `legal.py`

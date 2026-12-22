@@ -119,7 +119,7 @@ class Search:
         folders = [os.path.dirname(os.path.abspath(path))] + scorer.unit_dirs(self.project) + list(self.project.includes)
         self.cx = mutators.Ctx(addr, self.text0, seed, folders)
         # what equiv may know of the unit's types: arrays (memset/memcpy extents) and declared types (sign tests)
-        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0), self.cx.refs)
+        self.facts = equiv.Facts(levers.arrays_of(self.cx), lambda t: self.cx.etype(t, self.body0), self.cx.refs, self.cx.prototype)
         known = mutators.ALL + (steering.STEERING if mutators.FAKEMATCH else []) + levers.LEVERS
         self.mutators = [m for m in known if not only or m.__name__ in only]
         self.out = os.path.join(self.project.workdir(addr), 'search')

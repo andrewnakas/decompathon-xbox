@@ -214,6 +214,9 @@ FILLS = ('memset', 'memcpy')
 FILL_TARGET = re.compile(r'\b(?:memset|memcpy)\s*\(\s*&?\s*([A-Za-z_][\w\s\.\->]*?)\s*(?:\[[^\]]*\]\s*)*,')
 
 
+CALLED_AS = re.compile(r'\*\s*\)\s*\([^()]*\)\s*\)\s*(\w+)\s*\)\s*\(')        # ((R (*)(T))name)(
+
+
 def _effects(body):
     """(functions called, names stored to). memset and memcpy are not counted as calls but as stores
     to the place they fill: a loop over the same elements may take their place (equiv checks it)."""
@@ -275,6 +278,7 @@ def legal(body, start, types=(), fakematch=False):
             if what in FAKEMATCH_WORDS and len(re.findall(pat, c, re.M)) > len(re.findall(pat, c0, re.M)):
                 return what
         calls, stores = _effects(body)
+        calls |= {m.group(1) for m in CALLED_AS.finditer(c)}
         calls0, stores0 = _effects(start)
         if calls0 - calls:
             return 'a call is dropped: ' + ','.join(sorted(calls0 - calls))
